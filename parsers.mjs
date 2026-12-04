@@ -78,6 +78,20 @@ function filterUsableCalls(calls, tools) {
       }
       if (t === 'boolean' && typeof val === 'string') val = val.trim().toLowerCase() === 'true';
 
+      // 数组参数：模型常写成字符串（"[]"、"Get-ChildItem ..."），
+      // Codex 这类客户端会报 "invalid type: string, expected a sequence" 直接拒掉。
+      if (t === 'array' && typeof val === 'string') {
+        const s = val.trim();
+        let done = false;
+        if (s.startsWith('[')) {
+          try { const p = JSON.parse(s); if (Array.isArray(p)) { val = p; done = true; } } catch { /* 不是合法 JSON */ }
+        }
+        if (!done) {
+          const itemType = props[k]?.items?.type;
+          if (!itemType || itemType === 'string') val = s ? [s] : [];
+        }
+      }
+
       // 可选参数如果是空串，直接去掉，别让客户端拿空值去校验
       if (val === '' && !required.includes(k)) continue;
       cleaned[k] = val;
@@ -85,7 +99,9 @@ function filterUsableCalls(calls, tools) {
 
     const ok = required.every((k) => {
       const v = cleaned[k];
-      return v !== undefined && v !== null && String(v).trim() !== '';
+      if (v === undefined || v === null) return false;
+      if (Array.isArray(v)) return v.length > 0;
+      return String(v).trim() !== '';
     });
     if (!ok) continue;
     out.push({ ...c, function: { ...c.function, arguments: JSON.stringify(cleaned) } });

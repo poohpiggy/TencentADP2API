@@ -21,6 +21,30 @@
 
 ---
 
+## 兼容性说明
+
+> ⚠️ **本项目主要在 [DSH](https://github.com/deepseek-ai/deepseek-harness)（DeepSeek Harness）下开发和测试。**
+
+协议层是标准 OpenAI 接口，理论上任何客户端都能连。但代理内部有几处**针对 DSH 的内容处理**：
+
+- 剥除 `<ctx>` 时间戳注入
+- 剥除 `<system-reminder>` 技能清单
+- 识别 `Time sampled while…` 这类元信息消息
+- 按"本次对话的第一句话"识别会话（因为 DSH 不同对话传同一个 user）
+
+这些逻辑只在匹配到 DSH 的痕迹时触发，其他客户端一般不受影响——但**没有系统验证过**。
+
+| 客户端 | 状态 |
+|---|---|
+| **DSH** | ✅ 主要测试环境 |
+| Cherry Studio / ChatBox | ⚠️ 未验证 |
+| Codex CLI | ⚠️ 部分可用（需 `wire_api = "chat"`；system prompt 47K、单轮 12K+ token，偶发上游断流） |
+| Cline / Roo Code | ⚠️ 未验证 |
+
+提 issue 时请附上：**客户端名称与版本 + 代理终端日志**（每次请求都会打印 `req` / `resp` 两行）。
+
+---
+
 ## 快速开始
 
 ### 1. 装 Node.js
@@ -223,6 +247,7 @@ resp text=… calls=1 clean=0字 usage=1234
 
 ## 已知限制
 
+- **客户端适配**：以 DSH 为主，其他客户端未系统验证（见上方「兼容性说明」）
 - **基于旧版接口**：`/v1/qbot/chat/sse` 官方标注 **2026-12-31 下线**，新版是 `/adp/v2/chat`（事件结构不同，迁移中）
 - **缓存命中率**：接口不返回，客户端显示 0% 属于"未知"
 - **采样参数**：温度 / max_tokens 由平台应用配置决定，请求里传了也无效

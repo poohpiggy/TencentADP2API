@@ -122,8 +122,29 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey }
   let usage = null;
   let echoed = false;
 
-  for await (const chunk of r.body) {
-    for (const { event, data } of split(dec.decode(chunk, { stream: true }))) {
+  // 上游偶尔会"断流但不断连"：一个字节都不再推，也不关闭连接。
+  // 不设超时的话客户端会永远转圈，所以这里做空闲超时，超时就把已有内容当成结果返回。
+  const IDLE_MS = Number(ENV.ADP_IDLE_MS || 90000);
+  const reader = r.body.getReader();
+  const readChunk = () => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err = new Error('upstream idle timeout');
+      err.code = 'IDLE';
+      reject(err);
+    }, IDLE_MS);
+    reader.read().then(
+      (v) => { clearTimeout(timer); resolve(v); },
+      (e) => { clearTimeout(timer); reject(e); }
+    );
+  });
+
+  let idleTimedOut = false;
+  try {
+    for (;;) {
+      const { value, done } = await readChunk();
+      if (done) break;
+      const chunk = value;
+      for (const { event, data } of split(dec.decode(chunk, { stream: true }))) {
       let j;
       try { j = JSON.parse(data); } catch { continue; }
 
@@ -160,10 +181,19 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey }
           };
         }
       }
+      }
+    }
+  } catch (e) {
+    if (e && e.code === 'IDLE') {
+      idleTimedOut = true;
+      log(`⚠ 上游 ${IDLE_MS}ms 没有新数据，按超时收尾（已收到 ${text.length} 字）`);
+      try { await reader.cancel(); } catch { /* ignore */ }
+    } else {
+      throw e;
     }
   }
 
-  return { text, think, usage };
+  return { text, think, usage, idleTimedOut };
 }
 
 /** 兜底解析：模型偶尔用一种我们没覆盖的 DSML 变体，
