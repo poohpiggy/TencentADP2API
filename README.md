@@ -5,7 +5,7 @@
 任何支持自定义 baseURL 的客户端（Cherry Studio、ChatBox、Cline、DSH、CCSwitch…）都能直接用。
 
 > ⚠️ 本项目为**非官方第三方工具**，与腾讯公司无隶属关系。
-> 它调用的是平台**公开文档中的接口**，不是网页反代，也不需要抓取登录凭证。
+> 鉴权使用平台控制台生成的 AppKey，调用官方公开的对话接口。
 
 ---
 
@@ -302,10 +302,10 @@ resp text=… calls=1 clean=0字 usage=1234
 | 文件 | 用途 |
 |---|---|
 | `tencent-agent-2api.mjs` | 主程序，零依赖，Node 18+ |
-| `parsers.mjs` | 工具调用解析 |
+| `parsers.mjs` | 工具调用解析（7 种格式） |
 | `启动.cmd` | Windows 启动脚本（GBK + CRLF） |
-| `recon/` | 开发期间的诊断脚本（不随发布） |
-| `archive/` | 历史版本（不随发布） |
+| `config.example` | 配置项示例 |
+| `docs/img/` | AppKey 获取流程截图 |
 
 ---
 
