@@ -183,6 +183,47 @@ set ADP_APPKEY=你刚才复制的那串
 
 ---
 
+## 为什么不用官方 Gateway（原生 function calling）
+
+腾讯云 ADP **确实有一个 OpenAI 形状的原生网关**，支持 function calling：
+
+```
+POST https://api.adp.cloud.tencent.com/chat/completions
+Authorization: Bearer <ADP_API_KEY>
+```
+
+> 注意：**没有 `/v1`**，跟标准 OpenAI 路径不同。
+
+如果能用这条路，本项目那套文本级工具调用桥接就完全没必要了——工具调用会是原生的，首字延迟低、参数逐字流、不会出现标记泄漏。
+
+**但学校 / 教育版用户拿不到 `ADP_API_KEY`。**
+
+| 凭据 | 长度 | 官方 Gateway | AppKey SSE |
+|---|---|---|---|
+| `ADP_API_KEY`（Tool Key） | — | ✅ 唯一可用 | — |
+| 应用 AppKey | 128 位 | ❌ 401 | ✅ |
+| 教育版 API Key | 36 位 UUID | ❌ 401 | ❌ |
+| 教育版登录 token | 64 位 | ❌ 401 | ✅ |
+
+`ADP_API_KEY` 只在下面两个入口创建，**教育版控制台（`edu.tencent.com`）没有这个页面**：
+
+- 公云：`https://adp.cloud.tencent.com/adp#/key-manage`
+- 独立站：`https://adp.tencent.com/adp#/key-manage`
+
+上表中三种凭据打 `api.adp.cloud.tencent.com` 都实测返回：
+
+```json
+{"error":{"code":"AuthenticationError","message":"模型认证失败，凭证无效或已过期。"}}
+```
+
+所以本项目只能走 **AppKey + agent SSE**，工具调用只能靠文本桥接。这是平台限制，不是实现偷懒。
+
+> 如果你有公云 / 独立站账号，能拿到 Tool Key，建议直接用
+> [腾讯官方的 DSH 插件](https://github.com/TencentCloudADP/Tencent-ADP-dsh-plugin)，
+> 它走原生 Gateway，不需要桥接。
+
+---
+
 ## 关于工具调用（重要）
 
 平台接口**本身不支持 function calling**。模型只能把调用"写"在正文里。
