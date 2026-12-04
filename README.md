@@ -2,7 +2,7 @@
 
 **把学校 / 教育版的腾讯智能体平台（ADP / LKE）应用，接成 OpenAI 兼容接口。**
 
-任何支持自定义 baseURL 的客户端（Cherry Studio、ChatBox、Cline、DSH、CCSwitch…）都能直接用。
+对外是标准 OpenAI 协议，主要在 **DSH** 下开发和测试。
 
 > ⚠️ 本项目为**非官方第三方工具**，与腾讯公司无隶属关系。
 > 鉴权使用平台控制台生成的 AppKey，调用官方公开的对话接口。
