@@ -1,4 +1,4 @@
-# TencentAgent2API 配置示例
+# TencentADP2API 配置示例
 # 复制成 .env 或直接改 启动.cmd，二选一即可。
 
 # 必填：腾讯云智能体开发平台应用的 AppKey

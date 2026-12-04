@@ -1,4 +1,4 @@
-# TencentAgent2API
+# TencentADP2API
 
 **把学校 / 教育版的腾讯智能体平台（ADP / LKE）应用，接成 OpenAI 兼容接口。**
 
@@ -66,7 +66,7 @@ set ADP_APPKEY=你的密钥
 双击 `启动.cmd`，看到这行就成了：
 
 ```
-TencentAgent2API on http://127.0.0.1:8791/v1  model=deepseek-flash  key=ok
+TencentADP2API on http://127.0.0.1:8791/v1  model=deepseek-flash  key=ok
 ```
 
 ### 4. 客户端配置
@@ -301,7 +301,7 @@ resp text=… calls=1 clean=0字 usage=1234
 
 | 文件 | 用途 |
 |---|---|
-| `tencent-agent-2api.mjs` | 主程序，零依赖，Node 18+ |
+| `tencent-adp-2api.mjs` | 主程序，零依赖，Node 18+ |
 | `parsers.mjs` | 工具调用解析（7 种格式） |
 | `启动.cmd` | Windows 启动脚本（GBK + CRLF） |
 | `config.example` | 配置项示例 |

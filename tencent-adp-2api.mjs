@@ -508,5 +508,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  log(`TencentAgent2API on http://${HOST}:${PORT}/v1  model=${MODEL_NAME}  ctx=${MODE}  key=${APPKEY ? 'ok' : 'MISSING'}`);
+  log(`TencentADP2API on http://${HOST}:${PORT}/v1  model=${MODEL_NAME}  ctx=${MODE}  key=${APPKEY ? 'ok' : 'MISSING'}`);
 });
