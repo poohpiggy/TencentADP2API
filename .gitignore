@@ -1,0 +1,30 @@
+# ---- 密钥与本地配置（绝不提交）----
+.env
+*.env
+config.txt
+配置.txt
+cookie.txt
+token.txt
+appkey.txt
+
+# ---- 运行时产物 ----
+*.log
+*.zip
+*.jsonl
+usage.jsonl
+conversations.json
+config-cache.json
+waf-url.txt
+backup/
+backup-*/
+
+# ---- 系统与编辑器 ----
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+
+# ---- 依赖（本项目零依赖，仅防误提交）----
+node_modules/

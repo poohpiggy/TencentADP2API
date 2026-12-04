@@ -1,0 +1,23 @@
+# TencentAgent2API 配置示例
+# 复制成 .env 或直接改 启动.cmd，二选一即可。
+
+# 必填：腾讯云智能体开发平台应用的 AppKey
+# 获取方式见 README「如何获取 AppKey」
+ADP_APPKEY=
+
+# 端口（默认 8791）
+PORT=8791
+
+# 监听地址：默认只允许本机；想让局域网访问改成 0.0.0.0
+HOST=127.0.0.1
+
+# 访问口令：设置后客户端必须带 Authorization: Bearer <值>
+PROXY_KEY=
+
+# 客户端里显示的模型名
+ADP_MODEL=deepseek-flash
+
+# 上下文模式：
+#   session   服务端记住上下文，只发最新一句（推荐，省 token）
+#   stateless 每次请求重发完整历史
+COPY_MODE=session
