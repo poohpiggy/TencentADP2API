@@ -7,13 +7,22 @@ function sanitizeArg(v) {
   let s = String(v ?? '');
   // 从第一个可疑标记处截断
   let cut = s.length;
-  const pats = [/<[^>]{0,60}DSML/i, /[|｜]\s*DSML/i, /<\/?\s*tool[\s_-]?call/i, /<\/?\s*parameter/i];
+  const pats = [
+    /<[^>]{0,60}DSML/i,
+    /[|｜]\s*DSML/i,
+    /<\/?\s*tool[\s_-]?call\b/i,
+    /<\/?\s*parameter\b/i,
+    /<\/?\s*invoke\b/i,
+    /<\/?\s*arguments\b/i,
+    /<\/?\s*function_calls\b/i,
+  ];
   for (const p of pats) {
     const m = p.exec(s);
     if (m && m.index < cut) cut = m.index;
   }
   s = s.slice(0, cut);
-  return s.replace(/<[^>]*>/g, '').trim();
+  // 只清已知调用外壳标签，保留代码/HTML/泛型/比较符里的合法 <...>
+  return s.replace(/<\/?\s*(?:tool[\s_-]?call|tool[\s_-]?name|tool|parameter|invoke|arguments|function_calls)\b[^>]*>/gi, '').trim();
 }
 
 function scrubMarkup(s) {
@@ -156,12 +165,28 @@ function extractToolcallXml(text, allowed) {
 
     if (!name) {
       // 形态 B：<toolcall>{"name":"pwsh","arguments":{...}}</toolcall>
+      // 兼容：arguments 为 JSON 字符串；或参数直接拍平在顶层 {"name":"pwsh","command":"..."}
       const jm = bodyRaw.match(/\{[\s\S]*\}/);
       if (jm) {
         try {
           const o = JSON.parse(jm[0]);
-          name = o.name || o.tool || name;
-          args = o.arguments || o.args || o.params || o.parameters || o.input || {};
+          if (o && typeof o === 'object' && !Array.isArray(o)) {
+            name = o.name || o.tool || name;
+            let rawArgs = o.arguments ?? o.args ?? o.params ?? o.parameters ?? o.input;
+            if (typeof rawArgs === 'string') {
+              try { rawArgs = JSON.parse(rawArgs); } catch { /* 保持原值 */ }
+            }
+            if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+              args = rawArgs;
+            } else {
+              const flat = {};
+              for (const [k, v] of Object.entries(o)) {
+                if (k === 'name' || k === 'tool') continue;
+                flat[k] = v;
+              }
+              if (Object.keys(flat).length) args = flat;
+            }
+          }
         } catch { /* 不是 JSON */ }
       }
     }
@@ -236,7 +261,7 @@ function extractBareJsonArgs(text, tools) {
       if (c === '{') depth++;
       else if (c === '}') { depth--; if (depth === 0) break; }
     }
-    if (depth !== 0) break;
+    if (depth !== 0) continue;
     let obj;
     try { obj = JSON.parse(text.slice(i, j + 1)); } catch { continue; }
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
@@ -254,7 +279,9 @@ function extractBareJsonArgs(text, tools) {
         id: 'call_' + crypto.randomBytes(8).toString('hex'),
         type: 'function',
         function: { name: f.name, arguments: JSON.stringify(obj) },
+        _span: [i, j + 1],
       });
+      i = j;
       break;
     }
   }
@@ -288,7 +315,14 @@ function extractCalls(text, tools) {
   {
     const bare = extractBareJsonArgs(text, tools);
     if (bare.length) {
-      let rest = text.replace(/\{[\s\S]*?\}/, '').replace(/<\/?\s*arguments\s*>/gi, '');
+      // 按精确起止区间倒序剔除，避免嵌套 JSON 被非贪婪正则删残
+      let rest = text;
+      for (let k = bare.length - 1; k >= 0; k--) {
+        const span = bare[k]._span;
+        if (span) rest = rest.slice(0, span[0]) + rest.slice(span[1]);
+        delete bare[k]._span;
+      }
+      rest = rest.replace(/<\/?\s*arguments\s*>/gi, '');
       return { calls: bare, clean: scrubMarkup(rest).trim() };
     }
   }

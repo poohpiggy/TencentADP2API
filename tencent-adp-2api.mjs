@@ -13,42 +13,155 @@
  *   stateless  每次新会话，客户端重发完整历史（默认，等价官方语义）
  *   session    复用服务端会话，只发最后一条
  *
- * 环境变量：ADP_APPKEY（必填）、PORT（8792）、ADP_MODEL（Copy）、PROXY_KEY、COPY_MODE
+ * 环境变量：ADP_APPKEY（必填）、PORT（8848）、ADP_MODEL（deepseek-flash）、PROXY_KEY、COPY_MODE
+ *          自动读取同目录 config.txt / config.ini / config.cfg / .env（系统环境变量优先）
  */
 
 import http from 'node:http';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import {
-  extractCalls, filterUsableCalls, scrubMarkup, safePrefix,
+  extractCalls, filterUsableCalls, scrubMarkup,
 } from './parsers.mjs';
+
+// 自动读取同目录配置文件（按优先级取第一个存在的；不覆盖已有的系统环境变量）
+for (const cfgName of ['config.txt', 'config.ini', 'config.cfg', '.env']) {
+  const cfgUrl = new URL(cfgName, import.meta.url);
+  if (!fs.existsSync(cfgUrl)) continue;
+  try {
+    const raw = fs.readFileSync(cfgUrl, 'utf8').replace(/^\uFEFF/, '');
+    for (const line of raw.split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t || t.startsWith('#') || t.startsWith(';') || t.startsWith('[')) continue;
+      const eq = t.indexOf('=');
+      if (eq <= 0) continue;
+      const k = t.slice(0, eq).trim();
+      let v = t.slice(eq + 1).trim();
+      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+      if (k && !(k in process.env)) process.env[k] = v;
+    }
+  } catch { /* 读取失败时忽略 */ }
+  break;
+}
 
 const ENV = process.env;
 const APPKEY = ENV.ADP_APPKEY || '';
 const SSE_URL = ENV.ADP_SSE_URL || 'https://wss.lke.cloud.tencent.com/v1/qbot/chat/sse';
-const PORT = Number(ENV.PORT || 8791);
+const PORT = Number(ENV.PORT || 8848);
 const HOST = ENV.HOST || '127.0.0.1';
 const PROXY_KEY = ENV.PROXY_KEY || '';
 const MODEL_NAME = ENV.ADP_MODEL || 'deepseek-flash';
 const THROTTLE = Number(ENV.ADP_THROTTLE || 5);
 const MODE = (ENV.COPY_MODE || 'stateless').toLowerCase();
 
+const MAX_SESSIONS = Number(ENV.ADP_MAX_SESSIONS || 500);
+const MAX_CONCURRENT = Number(ENV.ADP_MAX_CONCURRENT ?? 3);
+const MIN_INTERVAL_MS = Number(ENV.ADP_MIN_INTERVAL_MS ?? 350);
+const MAX_RETRIES = Number(ENV.ADP_MAX_RETRIES ?? 4);
+const RETRY_BASE_MS = Number(ENV.ADP_RETRY_BASE_MS ?? 2500);
+
 const sessions = new Map();
 // session 模式下 system 只发一次的记录（省 token）
 const systemSent = new Set();
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
+// 上游全局门禁：限制在途并发 + 平滑发车间隔 + 遇 460011 全局冷却，
+// 防止多个请求同时重试互相踩踏，把上游速率窗口/惩罚期越刷越死。
+let inFlight = 0;
+let lastLaunchAt = 0;
+let cooldownUntil = 0;
+let rateLimitStreak = 0;
+const waiters = [];
+let pumpTimer = null;
+
+function pumpQueue() {
+  pumpTimer = null;
+  while (waiters.length) {
+    if (waiters[0].aborted) { waiters.shift(); continue; }
+    if (MAX_CONCURRENT > 0 && inFlight >= MAX_CONCURRENT) return;
+
+    const now = Date.now();
+    const delay = Math.max(cooldownUntil - now, lastLaunchAt + MIN_INTERVAL_MS - now);
+    if (delay > 0) {
+      pumpTimer = setTimeout(pumpQueue, delay);
+      return;
+    }
+
+    const w = waiters.shift();
+    inFlight++;
+    lastLaunchAt = now;
+    w.resolve();
+  }
+}
+
+function schedulePump() {
+  if (!pumpTimer) pumpQueue();
+}
+
+function acquireSlot(signal) {
+  if (signal?.aborted) {
+    const e = new Error('aborted');
+    e.name = 'AbortError';
+    return Promise.reject(e);
+  }
+  return new Promise((resolve, reject) => {
+    const entry = {
+      aborted: false,
+      resolve: () => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      },
+    };
+    const onAbort = () => {
+      entry.aborted = true;
+      const e = new Error('aborted');
+      e.name = 'AbortError';
+      reject(e);
+      schedulePump();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    waiters.push(entry);
+    schedulePump();
+  });
+}
+
+function releaseSlot() {
+  if (inFlight > 0) inFlight--;
+  schedulePump();
+}
+
+function triggerRateLimitCooldown() {
+  rateLimitStreak++;
+  const exp = Math.min(rateLimitStreak - 1, 3);
+  const jitter = Math.floor(Math.random() * 600);
+  const backoff = Math.min(20000, RETRY_BASE_MS * (2 ** exp)) + jitter;
+  cooldownUntil = Math.max(cooldownUntil, Date.now() + backoff);
+  return backoff;
+}
+
+const isRateLimitText = (code, msg) => String(code) === '460011' || /460011|并发|频率|rate\s*limit/i.test(String(msg || ''));
+
 function sseSplitter() {
   let buf = '';
-  return (chunk) => {
-    buf += chunk;
+  const parseFrame = (frame) => {
+    const lines = frame.split('\n');
+    const ev = lines.find((l) => l.startsWith('event:'))?.slice(6).trim() || 'message';
+    const data = lines.filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('');
+    return data ? { event: ev, data } : null;
+  };
+  return (chunk, flush = false) => {
+    if (chunk) buf += chunk.replace(/\r\n/g, '\n');
     const out = [];
     let i;
     while ((i = buf.indexOf('\n\n')) !== -1) {
-      const frame = buf.slice(0, i);
+      const item = parseFrame(buf.slice(0, i));
       buf = buf.slice(i + 2);
-      const ev = frame.split('\n').find((l) => l.startsWith('event:'))?.slice(6).trim() || 'message';
-      const data = frame.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('');
-      if (data) out.push({ event: ev, data });
+      if (item) out.push(item);
+    }
+    if (flush && buf.trim()) {
+      const item = parseFrame(buf);
+      buf = '';
+      if (item) out.push(item);
     }
     return out;
   };
@@ -66,13 +179,46 @@ function flatten(msgs) {
   for (const m of msgs || []) {
     const role = String(m?.role || 'user');
     const txt = textOfMsg(m);
+    if (role === 'assistant') {
+      const tc = Array.isArray(m?.tool_calls) && m.tool_calls.length
+        ? m.tool_calls.map((c) => {
+            const fn = c?.function || {};
+            let args = fn.arguments || '{}';
+            try { args = JSON.parse(args); } catch { /* 保持原串 */ }
+            return `<toolcall>\n${JSON.stringify({ name: fn.name || '', arguments: args })}\n</toolcall>`;
+          }).join('\n')
+        : '';
+      const combined = [txt, tc].filter(Boolean).join('\n');
+      if (combined) parts.push(`[助手]\n${combined}`);
+      continue;
+    }
     if (!txt) continue;
-    if (role === 'tool') parts.push(`[工具结果 ${m?.name || ''}]\n${txt}`);
-    else if (role === 'assistant') parts.push(`[助手]\n${txt}`);
+    if (role === 'tool') parts.push(`[工具结果 ${m?.name || m?.tool_call_id || ''}]\n${txt}`);
     else if (role === 'system') parts.push(`[系统]\n${txt}`);
     else parts.push(`[用户]\n${txt}`);
   }
   return parts.join('\n\n');
+}
+
+/** 把 JSON Schema 压缩成简短类型提示，让模型首次调用复杂对象/数组参数就能写对 */
+function fmtParamType(s) {
+  if (!s || typeof s !== 'object') return '';
+  if (Array.isArray(s.enum) && s.enum.length) return `:${s.enum.slice(0, 6).join('|')}`;
+  const fmtObj = (obj) => {
+    const props = obj?.properties || {};
+    const req = obj?.required || [];
+    const keys = Object.keys(props);
+    if (!keys.length) return '';
+    return `{${keys.map((k) => (req.includes(k) ? k : k + '?')).join(',')}}`;
+  };
+  if (s.type === 'array') {
+    const it = s.items || {};
+    if (it.type === 'object' || it.properties) return `:object[]${fmtObj(it)}`;
+    return `:${it.type || 'any'}[]`;
+  }
+  if (s.type === 'object' || s.properties) return `:object${fmtObj(s)}`;
+  if (s.type && s.type !== 'string') return `:${s.type}`;
+  return '';
 }
 
 /** 工具清单（只在有 tools 时追加，不覆盖客户端自己的 system） */
@@ -80,22 +226,32 @@ function buildToolBlock(tools) {
   if (!tools?.length) return '';
   const defs = tools.map((t) => {
     const fn = t.function || t;
-    const props = Object.keys(fn.parameters?.properties || {});
+    const propsObj = fn.parameters?.properties || {};
+    const props = Object.keys(propsObj);
     const req = fn.parameters?.required || [];
-    const ps = props.map((k) => (req.includes(k) ? k : k + '(可选)')).join('、');
+    const ps = props.map((k) => `${k}${req.includes(k) ? '' : '?'}${fmtParamType(propsObj[k])}`).join('、');
     return `- ${fn.name}：${String(fn.description || '').slice(0, 80)}${ps ? `（参数：${ps}）` : ''}`;
   }).join('\n');
   return `\n\n可用工具（本机执行，调用后客户端会真的跑，结果会回传给你）：\n${defs}\n`
     + '\n需要调用工具时，严格用下面这一种格式，不要加别的包装、不要用代码块：\n'
     + '<toolcall>\n{"name": "工具名", "arguments": {"参数名": "参数值"}}\n</toolcall>\n'
-    + '\n一次要调用多个工具就写多个 <toolcall> 块。普通对话直接回答，不要写 <toolcall>。';
+    + '\n一次要调用多个工具就写多个 <toolcall> 块。普通对话直接回答，不要写 <toolcall>。'
+    + '\n注意：当前接口仅支持纯文本，不支持直接查看图片，请勿调用读取图片类工具。';
 }
 
 async function chat({ content, systemRole, signal, onText, onThink, sessionKey }) {
   let sessionId = crypto.randomBytes(16).toString('hex');
   if (MODE === 'session' && sessionKey) {
     sessionId = sessions.get(sessionKey) || sessionId;
+    // 有上限的 LRU：Map 保留插入顺序，超了删最早那条，
+    // 否则长时间运行 sessions / systemSent 只增不减。
+    sessions.delete(sessionKey);
     sessions.set(sessionKey, sessionId);
+    if (sessions.size > MAX_SESSIONS) {
+      const oldest = sessions.keys().next().value;
+      sessions.delete(oldest);
+      systemSent.delete(oldest);
+    }
   }
 
   const body = {
@@ -115,7 +271,15 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey }
     body: JSON.stringify(body),
     signal,
   });
-  if (!r.ok) throw new Error(`上游 HTTP ${r.status}: ${(await r.text().catch(() => '')).slice(0, 200)}`);
+  if (!r.ok) {
+    const rawErr = (await r.text().catch(() => '')).slice(0, 200);
+    const err = new Error(`上游 HTTP ${r.status}: ${rawErr}`);
+    if (r.status === 429 || isRateLimitText(r.status, rawErr)) {
+      err.isRateLimit = true;
+      err.code = r.status;
+    }
+    throw err;
+  }
 
   const split = sseSplitter();
   const dec = new TextDecoder();
@@ -124,38 +288,50 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey }
   let usage = null;
   let echoed = false;
 
-  // 上游偶尔会"断流但不断连"：一个字节都不再推，也不关闭连接。
-  // 不设超时的话客户端会永远转圈，所以这里做空闲超时，超时就把已有内容当成结果返回。
+  // 上游偶尔会"假死"：不再吐有效正文/思考，但不断连（甚至继续发心跳空帧）。
+  // 只在收到真实 reply/thought 时刷新 lastActivityAt，避免心跳空帧把空闲超时骗过去。
   const IDLE_MS = Number(ENV.ADP_IDLE_MS || 90000);
+  let lastActivityAt = Date.now();
   const reader = r.body.getReader();
-  const readChunk = () => new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      const err = new Error('upstream idle timeout');
-      err.code = 'IDLE';
-      reject(err);
-    }, IDLE_MS);
-    reader.read().then(
-      (v) => { clearTimeout(timer); resolve(v); },
-      (e) => { clearTimeout(timer); reject(e); }
-    );
-  });
+  const makeIdleErr = () => {
+    const err = new Error('upstream idle timeout');
+    err.code = 'IDLE';
+    return err;
+  };
+  const readChunk = () => {
+    const remain = IDLE_MS - (Date.now() - lastActivityAt);
+    if (remain <= 0) return Promise.reject(makeIdleErr());
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(makeIdleErr()), remain);
+      reader.read().then(
+        (v) => { clearTimeout(timer); resolve(v); },
+        (e) => { clearTimeout(timer); reject(e); }
+      );
+    });
+  };
 
-  let idleTimedOut = false;
-  try {
-    for (;;) {
-      const { value, done } = await readChunk();
-      if (done) break;
-      const chunk = value;
-      for (const { event, data } of split(dec.decode(chunk, { stream: true }))) {
+  const handleFrames = (frames) => {
+    for (const { event, data } of frames) {
       let j;
       try { j = JSON.parse(data); } catch { continue; }
 
-      if (event === 'error') throw new Error(j?.error?.message || JSON.stringify(j).slice(0, 200));
+      if (event === 'error') {
+        const errCode = j?.error?.code ?? j?.payload?.code ?? '';
+        const errMsg = j?.error?.message || j?.payload?.message || JSON.stringify(j).slice(0, 200);
+        const err = new Error(errCode ? `${errCode} ${errMsg}` : errMsg);
+        if (isRateLimitText(errCode, errMsg)) {
+          err.isRateLimit = true;
+          err.code = errCode || '460011';
+        }
+        throw err;
+      }
 
       if (event === 'reply') {
         const c = j?.payload?.content;
         if (typeof c !== 'string' || !c) continue;
         if (!echoed) { echoed = true; if (c === content) continue; }
+        lastActivityAt = Date.now();
+        rateLimitStreak = 0;
         text += c;
         onText?.(c, text);
         continue;
@@ -167,6 +343,8 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey }
           ? procs.map((p) => p?.debugging?.content || '').join('')
           : (j?.payload?.content ?? j?.payload?.text ?? '');
         if (typeof c !== 'string' || !c) continue;
+        lastActivityAt = Date.now();
+        rateLimitStreak = 0;
         think += c;
         onThink?.(c);
         continue;
@@ -183,12 +361,23 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey }
           };
         }
       }
-      }
     }
+  };
+
+  let idleTimedOut = false;
+  try {
+    for (;;) {
+      const { value, done } = await readChunk();
+      if (done) break;
+      handleFrames(split(dec.decode(value, { stream: true })));
+      if (Date.now() - lastActivityAt >= IDLE_MS) throw makeIdleErr();
+    }
+    // 冲掉解码器与 SSE 缓冲区里最后一帧（防尾部缺少 \n\n 时丢 usage/正文）
+    handleFrames(split(dec.decode(), true));
   } catch (e) {
     if (e && e.code === 'IDLE') {
       idleTimedOut = true;
-      log(`⚠ 上游 ${IDLE_MS}ms 没有新数据，按超时收尾（已收到 ${text.length} 字）`);
+      log(`⚠ 上游 ${IDLE_MS}ms 无有效内容输出，按超时收尾（正文 ${text.length} 字 / 思考 ${think.length} 字）`);
       try { await reader.cancel(); } catch { /* ignore */ }
     } else {
       throw e;
@@ -196,6 +385,39 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey }
   }
 
   return { text, think, usage, idleTimedOut };
+}
+
+/** 带全局门禁与首字前 460011 自动退避重试的 chat 包装 */
+async function chatWithGate(opts) {
+  let emittedAny = false;
+  const wrapped = {
+    ...opts,
+    onText: (d, full) => { emittedAny = true; opts.onText?.(d, full); },
+    onThink: (d) => { emittedAny = true; opts.onThink?.(d); },
+  };
+
+  for (let attempt = 0; ; attempt++) {
+    await acquireSlot(opts.signal);
+    try {
+      const res = await chat(wrapped);
+      // 上游偶发 0 字秒断（既无正文、无思考也无 usage），在未向客户端输出任何内容前自动重试一次
+      if (!res.text && !res.think && !res.usage && !emittedAny && attempt < 1) {
+        log('⚠ 上游返回空流（0 字无 usage），自动重试一次');
+        continue;
+      }
+      rateLimitStreak = 0;
+      return res;
+    } catch (e) {
+      if (e?.isRateLimit && !emittedAny && attempt < MAX_RETRIES) {
+        const backoff = triggerRateLimitCooldown();
+        log(`⚠ 上游限流 (${e.code || '460011'})，全局冷却 ${backoff}ms 后第 ${attempt + 1}/${MAX_RETRIES} 次重试`);
+        continue;
+      }
+      throw e;
+    } finally {
+      releaseSlot();
+    }
+  }
 }
 
 /** 兜底解析：模型偶尔用一种我们没覆盖的 DSML 变体，
@@ -253,7 +475,11 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/healthz') {
-    return sendJson(res, 200, { ok: true, mode: 'adp', model: MODEL_NAME, ctx: MODE, key: APPKEY ? 'present' : 'missing' });
+    return sendJson(res, 200, {
+      ok: true, mode: 'adp', model: MODEL_NAME, ctx: MODE,
+      key: APPKEY ? 'present' : 'missing',
+      inFlight, queued: waiters.filter((w) => !w.aborted).length,
+    });
   }
 
   if (url.pathname === '/v1/models') {
@@ -358,33 +584,72 @@ const server = http.createServer(async (req, res) => {
 
     // 流式状态
     let pendingText = '';     // 可能是标记开头的尾巴
-    const emitted = [];       // 已发出的 tool_call: {id, name, argsLen}
+    let sentText = '';        // 已经发给客户端的正文
+    let nextHoldLog = 2000;   // 长工具调用参数进度日志阈值
+    const allowedToolNames = new Set(tools.map((t) => (t.function || t)?.name).filter(Boolean));
+    const earlyEmitted = [];  // 标准 <toolcall> 提前发出的 header: { id, name }
 
-    // 工具模式下 { 也可能是一段裸 JSON 调用，一并扣住
-    const hold = useTools ? /[<`{]/ : /[<`]/;
+    // 只针对明确的标准 <toolcall>{"name":"合法工具名" 提前发 header，
+    // 让 DSH 前台在写大文件/长命令的第 1 秒就能显示工具调用状态，同时零误判风险。
+    const emitEarlyStandardCalls = (fullText) => {
+      if (!useTools || !stream) return;
+      const re = /<tool[\s_-]?call\b[^>]*>\s*\{\s*"name"\s*:\s*"([^"]+)"/gi;
+      let m;
+      let idx = 0;
+      while ((m = re.exec(fullText))) {
+        const name = m[1];
+        if (!allowedToolNames.has(name)) continue;
+        if (!earlyEmitted[idx]) {
+          const callId = 'call_' + crypto.randomBytes(8).toString('hex');
+          earlyEmitted[idx] = { id: callId, name };
+          res.write(`data: ${JSON.stringify(pick(id, {
+            tool_calls: [{ index: idx, id: callId, type: 'function', function: { name, arguments: '' } }],
+          }))}\n\n`);
+        }
+        idx++;
+      }
+    };
+
+    // 工具模式下 { 也可能是一段裸 JSON 调用，一并检查
+    const hold = useTools ? /[<`{]/ : /</;
+    const isLikelyTagPrefix = (s) => {
+      // 去掉开头 '<' 和紧跟空白，判断是否可能是调用标签或 DSML
+      const rest = s.slice(1).replace(/^\s*/, '');
+      if (!rest) return true;
+      if (/^[|｜]/.test(rest)) return true;
+      const w = rest.replace(/^\/\s*/, '').toLowerCase();
+      if (!w) return true;
+      const stems = ['tool', 'dsml', 'invoke', 'parameter', 'arguments', 'function_calls'];
+      return stems.some((k) => k.startsWith(w) || w.startsWith(k));
+    };
     const takeSafe = (buf) => {
       const idx = buf.search(hold);
       if (idx === -1) return buf;
       if (idx > 0) return buf.slice(0, idx);
-      // 以可疑字符开头：先扣着；确认不像标记才放行大部分
-      if (buf.length > 800) {
-        // 整段里只要出现标记痕迹（含带空格的竖线），就一直扣到结尾
-        if (/DSML|tool[\s_-]?call|invoke\s+name|parameter\s+name|<\s*(?:[|｜]\s*){2}/i.test(buf)) return '';
-        return buf.slice(0, buf.length - 60);
+
+      const ch = buf[0];
+      if (ch === '`') {
+        // 只有三反引号围栏才扣住；行内单反引号直接放行，避免普通 Markdown 卡顿
+        if (buf.length < 3) return /^`+$/.test(buf) ? '' : buf[0];
+        if (buf.startsWith('```')) return '';
+        return buf[0];
+      }
+      if (ch === '{') {
+        // 只有像裸 JSON 对象的 {"..."} 才扣住，普通花括号直接放行
+        const rest = buf.slice(1).replace(/^\s*/, '');
+        if (!rest) return buf.length < 16 ? '' : buf[0];
+        if (rest[0] === '"') return '';
+        return buf[0];
+      }
+      if (ch === '<') {
+        // 明确像工具/DSML 标签就一直扣到结尾（哪怕参数超 800 字也不泄漏）
+        if (isLikelyTagPrefix(buf)) return '';
+        // 长度够判断但仍含标记痕迹也扣住，否则放行 '<' 本身继续往后扫描
+        if (buf.length < 16) return '';
+        if (/DSML|tool[\s_-]?call|invoke\s+name|parameter\s+name|<\s*(?:[|｜]\s*){2}/i.test(buf.slice(0, 80))) return '';
+        return buf[0];
       }
       return '';
-    };
-
-    const emitCalls = (fullText) => {      if (!useTools) return;
-      const parsed = extractCalls(fullText, tools);
-      const calls = filterUsableCalls(parsed.calls, tools);
-      calls.forEach((c, i) => {
-        if (emitted[i]) return;   // 只发一次"开始"，参数等结尾统一下发
-        emitted[i] = { id: c.id, name: c.function.name, argsLen: 0 };
-        res.write(`data: ${JSON.stringify(pick(id, {
-          tool_calls: [{ index: i, id: c.id, type: 'function', function: { name: c.function.name, arguments: '' } }],
-        }))}\n\n`);
-      });
     };
 
     if (stream) {
@@ -395,6 +660,12 @@ const server = http.createServer(async (req, res) => {
         'access-control-allow-origin': '*',
       });
       res.write(': start\n\n');
+      // OpenAI 规范：流式第一个 chunk 要带 role，客户端据此初始化消息体
+      res.write(`data: ${JSON.stringify({
+        id, object: 'chat.completion.chunk',
+        created: Math.floor(Date.now() / 1000), model: MODEL_NAME,
+        choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }],
+      })}\n\n`);
     }
 
     log(`req content=${content.length}字 system=${systemRole.length}字 tools=${tools.length} useTools=${useTools} stream=${stream} ctx=${MODE}`);
@@ -409,7 +680,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     try {
-      const result = await chat({
+      const result = await chatWithGate({
         content,
         systemRole: systemToSend,
         sessionKey,
@@ -417,12 +688,17 @@ const server = http.createServer(async (req, res) => {
         onText: (d, full) => {
           if (!stream) return;
           pendingText += d;
-          const safe = takeSafe(pendingText);
-          if (safe) {
+          let safe;
+          while ((safe = takeSafe(pendingText))) {
             res.write(`data: ${JSON.stringify(pick(id, { content: safe }))}\n\n`);
+            sentText += safe;
             pendingText = pendingText.slice(safe.length);
           }
-          emitCalls(full);
+          if (useTools && pendingText.length >= nextHoldLog) {
+            log(`  ... 接收工具调用内容中: ${pendingText.length} 字`);
+            nextHoldLog += 2000;
+          }
+          emitEarlyStandardCalls(full);
         },
         onThink: (d) => {
           if (stream) res.write(`data: ${JSON.stringify(pick(id, { reasoning_content: d }))}\n\n`);
@@ -448,7 +724,22 @@ const server = http.createServer(async (req, res) => {
         log(`🔍 解析为空，原文 ${result.text.length} 字: ${JSON.stringify(result.text.slice(0, 500))}`);
       }
 
-      log(`resp text=${result.text.length}字 calls=${finalCalls.length} clean=${finalText.length}字 usage=${usage.total_tokens} system=${systemToSend ? 'sent' : 'skip'}`);
+      log(`resp text=${result.text.length}字 think=${result.think.length}字 calls=${finalCalls.length} clean=${finalText.length}字 usage=${usage.total_tokens} system=${systemToSend ? 'sent' : 'skip'}`);
+
+      // 上游思考耗时过长被平台掐断时，往往只吐了 think、正文为 0 且没有 token_stat；
+      // 不能悄悄发空 stop 让客户端以为正常结束，直接按上游断流报错以便客户端重试或提示用户。
+      if (!result.text && !finalCalls.length && !result.usage) {
+        const msg = result.think
+          ? `上游思考 ${result.think.length} 字后被平台断流，未输出正文（可能是单轮上下文过大或推理耗时超平台上限，可发「继续」或精简上下文重试）`
+          : '上游连接异常中断，未返回任何内容';
+        log(`⚠ ${msg}`);
+        if (stream) {
+          res.write(`data: ${JSON.stringify({ error: { message: msg, type: 'upstream_error' } })}\n\n`);
+          res.write('data: [DONE]\n\n');
+          return res.end();
+        }
+        return sendJson(res, 502, { error: { message: msg, type: 'upstream_error' } });
+      }
 
       if (!stream) {
         return sendJson(res, 200, {
@@ -467,10 +758,15 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      // 流式收尾：有工具调用时，被扣住的尾巴就是那段调用文本，绝不能当正文发出去。
-      // 另外，即使没解析出调用，只要尾巴里还有标记痕迹，也整段丢弃——
-      // 只删标记会留下参数里的脚本内容，那就是用户看到的"一大坨"。
-      if (!finalCalls.length) {
+      // 流式收尾：有工具调用时，被扣住的尾巴主要是调用文本，不能原样发出去；
+      // 但如果 finalText 比已发正文更长（例如调用前有普通句子被扣住），只补发干净的差额部分。
+      // 没解析出调用但尾巴仍有标记痕迹时整段丢弃，避免残缺脚本糊到聊天里。
+      if (finalCalls.length) {
+        if (finalText && finalText.length > sentText.length && finalText.startsWith(sentText)) {
+          const restClean = finalText.slice(sentText.length);
+          if (restClean) res.write(`data: ${JSON.stringify(pick(id, { content: restClean }))}\n\n`);
+        }
+      } else {
         const hasMark = /DSML|tool[\s_-]?call|invoke\s+name|parameter\s+name|<\s*(?:[|｜]\s*){2}/i.test(pendingText);
         if (hasMark) {
           log(`⚠ 尾巴里还有标记但没解析出调用，已丢弃（${pendingText.length} 字）: ${JSON.stringify(pendingText.slice(0, 200))}`);
@@ -479,20 +775,21 @@ const server = http.createServer(async (req, res) => {
           if (tail) res.write(`data: ${JSON.stringify(pick(id, { content: tail }))}\n\n`);
         }
       }
+      // 收尾补发已校验的 tool_calls：若标准 <toolcall> 已提前发过同名 header，直接复用其 id 补发参数
       for (let i = 0; i < finalCalls.length; i++) {
         const argsStr = finalCalls[i].function.arguments || '{}';
-        const cur = emitted[i];
-        if (!cur) {
+        const early = earlyEmitted[i];
+        if (early && early.name === finalCalls[i].function.name) {
           res.write(`data: ${JSON.stringify(pick(id, {
-            tool_calls: [{ index: i, id: finalCalls[i].id, type: 'function', function: { name: finalCalls[i].function.name, arguments: argsStr } }],
+            tool_calls: [{ index: i, function: { arguments: argsStr } }],
           }))}\n\n`);
-          continue;
-        }
-        if (argsStr.length > cur.argsLen) {
+        } else {
           res.write(`data: ${JSON.stringify(pick(id, {
-            tool_calls: [{ index: i, function: { arguments: argsStr.slice(cur.argsLen) } }],
+            tool_calls: [{ index: i, id: finalCalls[i].id, type: 'function', function: { name: finalCalls[i].function.name, arguments: '' } }],
           }))}\n\n`);
-          cur.argsLen = argsStr.length;
+          res.write(`data: ${JSON.stringify(pick(id, {
+            tool_calls: [{ index: i, function: { arguments: argsStr } }],
+          }))}\n\n`);
         }
       }
 
@@ -502,16 +799,47 @@ const server = http.createServer(async (req, res) => {
     } catch (e) {
       if (e.name === 'AbortError') return;
       log('chat error:', e.message);
+      const errObj = e?.isRateLimit
+        ? { message: e.message, type: 'rate_limit_error', code: String(e.code || '460011') }
+        : { message: e.message, type: 'upstream_error' };
       if (stream) {
-        res.write(`data: ${JSON.stringify({ error: { message: e.message, type: 'upstream_error' } })}\n\n`);
+        res.write(`data: ${JSON.stringify({ error: errObj })}\n\n`);
         res.write('data: [DONE]\n\n');
         return res.end();
       }
-      return sendJson(res, 502, { error: { message: e.message, type: 'upstream_error' } });
+      if (e?.isRateLimit) {
+        const bodyStr = JSON.stringify({ error: errObj });
+        res.writeHead(429, {
+          'content-type': 'application/json; charset=utf-8',
+          'content-length': Buffer.byteLength(bodyStr),
+          'retry-after': '5',
+          'access-control-allow-origin': '*',
+        });
+        return res.end(bodyStr);
+      }
+      return sendJson(res, 502, { error: errObj });
     }
   }
 
   sendJson(res, 404, { error: { message: 'not found' } });
+});
+
+if (!APPKEY) {
+  console.error('\n没有读到 ADP_APPKEY。');
+  console.error('解决：用记事本打开 config.txt，把 ADP_APPKEY= 后面填上你的密钥。');
+  console.error('密钥在平台的「应用发布 / API 密钥」页面，见 README 的「如何获取 AppKey」。\n');
+  process.exit(1);
+}
+
+server.on('error', (e) => {
+  if (e.code === 'EADDRINUSE') {
+    console.error(`\n端口 ${PORT} 已被占用。`);
+    console.error('多半是已经开了一个本程序，或者别的软件占着这个端口。');
+    console.error('解决：关掉旧窗口，或者在 config.txt 里换一个 PORT=88xx\n');
+  } else {
+    console.error(`\n启动失败：${e.code || ''} ${e.message}\n`);
+  }
+  process.exit(1);
 });
 
 server.listen(PORT, HOST, () => {

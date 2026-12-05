@@ -1,12 +1,13 @@
-# TencentADP2API 配置示例
-# 复制成 .env 或直接改 启动.cmd，二选一即可。
+# TencentADP2API 配置文件模板
+# 复制成 config.txt（或首次双击 启动.cmd 时自动生成），填入 ADP_APPKEY 即可。
+# 也支持命名为 config.ini / config.cfg / .env（均已加入 .gitignore，不会提交到 Git）。
 
 # 必填：腾讯云智能体开发平台应用的 AppKey
 # 获取方式见 README「如何获取 AppKey」
 ADP_APPKEY=
 
-# 端口（默认 8791）
-PORT=8791
+# 端口（默认 8848）
+PORT=8848
 
 # 监听地址：默认只允许本机；想让局域网访问改成 0.0.0.0
 HOST=127.0.0.1
@@ -21,3 +22,14 @@ ADP_MODEL=deepseek-flash
 #   session   服务端记住上下文，只发最新一句（推荐，省 token）
 #   stateless 每次请求重发完整历史
 COPY_MODE=session
+
+# Node.js 路径（如果已加入系统 PATH 保持 node 即可；否则填 node.exe 完整路径）
+# NODE=node
+
+# 以下为进阶可选参数（一般保持默认即可）
+# ADP_MAX_SESSIONS=500
+# ADP_IDLE_MS=90000
+# ADP_MAX_CONCURRENT=3
+# ADP_MIN_INTERVAL_MS=350
+# ADP_MAX_RETRIES=4
+# ADP_RETRY_BASE_MS=2500
