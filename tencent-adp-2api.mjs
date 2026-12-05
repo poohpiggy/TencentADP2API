@@ -86,7 +86,9 @@ function buildToolBlock(tools) {
     return `- ${fn.name}：${String(fn.description || '').slice(0, 80)}${ps ? `（参数：${ps}）` : ''}`;
   }).join('\n');
   return `\n\n可用工具（本机执行，调用后客户端会真的跑，结果会回传给你）：\n${defs}\n`
-    + '需要执行时请发起工具调用；不要用文字或代码块模拟调用。';
+    + '\n需要调用工具时，严格用下面这一种格式，不要加别的包装、不要用代码块：\n'
+    + '<toolcall>\n{"name": "工具名", "arguments": {"参数名": "参数值"}}\n</toolcall>\n'
+    + '\n一次要调用多个工具就写多个 <toolcall> 块。普通对话直接回答，不要写 <toolcall>。';
 }
 
 async function chat({ content, systemRole, signal, onText, onThink, sessionKey }) {
@@ -367,7 +369,7 @@ const server = http.createServer(async (req, res) => {
       // 以可疑字符开头：先扣着；确认不像标记才放行大部分
       if (buf.length > 800) {
         // 整段里只要出现标记痕迹（含带空格的竖线），就一直扣到结尾
-        if (/DSML|tool[-_]?call|invoke\s+name|parameter\s+name|<\s*(?:[|｜]\s*){2}/i.test(buf)) return '';
+        if (/DSML|tool[\s_-]?call|invoke\s+name|parameter\s+name|<\s*(?:[|｜]\s*){2}/i.test(buf)) return '';
         return buf.slice(0, buf.length - 60);
       }
       return '';
@@ -441,6 +443,11 @@ const server = http.createServer(async (req, res) => {
       }
       const finalText = useTools ? parsed.clean : result.text;
 
+      // 调试：解析出空结果但上游确有内容时，把原文打出来（ADP_DEBUG=1 才启用）
+      if (ENV.ADP_DEBUG && useTools && !finalCalls.length && !finalText && result.text) {
+        log(`🔍 解析为空，原文 ${result.text.length} 字: ${JSON.stringify(result.text.slice(0, 500))}`);
+      }
+
       log(`resp text=${result.text.length}字 calls=${finalCalls.length} clean=${finalText.length}字 usage=${usage.total_tokens} system=${systemToSend ? 'sent' : 'skip'}`);
 
       if (!stream) {
@@ -464,7 +471,7 @@ const server = http.createServer(async (req, res) => {
       // 另外，即使没解析出调用，只要尾巴里还有标记痕迹，也整段丢弃——
       // 只删标记会留下参数里的脚本内容，那就是用户看到的"一大坨"。
       if (!finalCalls.length) {
-        const hasMark = /DSML|tool[-_]?call|invoke\s+name|parameter\s+name|<\s*(?:[|｜]\s*){2}/i.test(pendingText);
+        const hasMark = /DSML|tool[\s_-]?call|invoke\s+name|parameter\s+name|<\s*(?:[|｜]\s*){2}/i.test(pendingText);
         if (hasMark) {
           log(`⚠ 尾巴里还有标记但没解析出调用，已丢弃（${pendingText.length} 字）: ${JSON.stringify(pendingText.slice(0, 200))}`);
         } else {

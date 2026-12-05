@@ -1,5 +1,5 @@
 // 工具调用解析（从 adp-proxy.mjs 自动抽取，两边共用）
-// 支持：<toolcall>/<tool_call>/<tool-call>、<toolname>+<arguments>、
+// 支持：<toolcall>/<tool_call>/<tool-call>/<tool call>、<toolname>+<arguments>、
 //       < ||DSML || invoke>、伪代码 pwsh(...)、裸 JSON、围栏块
 import crypto from 'node:crypto';
 
@@ -7,7 +7,7 @@ function sanitizeArg(v) {
   let s = String(v ?? '');
   // 从第一个可疑标记处截断
   let cut = s.length;
-  const pats = [/<[^>]{0,60}DSML/i, /[|｜]\s*DSML/i, /<\/?\s*tool[-_]?call/i, /<\/?\s*parameter/i];
+  const pats = [/<[^>]{0,60}DSML/i, /[|｜]\s*DSML/i, /<\/?\s*tool[\s_-]?call/i, /<\/?\s*parameter/i];
   for (const p of pats) {
     const m = p.exec(s);
     if (m && m.index < cut) cut = m.index;
@@ -21,7 +21,7 @@ function scrubMarkup(s) {
   const MARKER_CH = /[<>\s/|"'=_\-A-Za-z0-9]/;
 
   for (let i = 0; i < 8; i++) {
-    const m = /DSML|<\/?\s*tool[-_]?call|<\/?\s*parameter\b|<\/?\s*invoke\b|<\/?\s*arguments\b/i.exec(out);
+    const m = /DSML|<\/?\s*tool[\s_-]?call|<\/?\s*parameter\b|<\/?\s*invoke\b|<\/?\s*arguments\b/i.exec(out);
     if (!m) break;
 
     // 找到这个标记的起点（往回退到最近的 '<'）
@@ -112,7 +112,7 @@ function filterUsableCalls(calls, tools) {
 function extractToolcallXml(text, allowed) {
   const calls = [];
   let clean = text;
-  const re = /<tool[-_]?call\b([^>]*)>([\s\S]*?)(?=<\/tool[-_]?call>|<tool[-_]?call\b|$)/gi;
+  const re = /<tool[\s_-]?call\b([^>]*)>([\s\S]*?)(?=<\/tool[\s_-]?call>|<tool[\s_-]?call\b|$)/gi;
   let m;
   while ((m = re.exec(text))) {
     const attrs = m[1] || '';
@@ -122,9 +122,27 @@ function extractToolcallXml(text, allowed) {
 
     if (!name) {
       // 形态 A：<toolcall><toolname>pwsh</toolname><arguments>{...}</arguments></toolcall>
-      const tn = /<toolname>\s*([^<]+?)\s*<\/toolname>/i.exec(bodyRaw);
+      const tn = /<tool[\s_-]?name>\s*([^<]+?)\s*<\/tool[\s_-]?name>/i.exec(bodyRaw);
       if (tn) {
         name = tn[1].trim();
+        const ag = /<arguments>\s*([\s\S]*?)\s*<\/arguments>/i.exec(bodyRaw);
+        if (ag) {
+          try { args = JSON.parse(ag[1]); }
+          catch {
+            const jm2 = ag[1].match(/\{[\s\S]*\}/);
+            if (jm2) { try { args = JSON.parse(jm2[0]); } catch { /* ignore */ } }
+          }
+        }
+      }
+    }
+
+    // 形态 A2：<tool call><tool name="pwsh">dir</tool></tool call>
+    //          或 <tool name="pwsh">...</tool>（名字在属性上）
+    if (!name) {
+      const na = /<tool[\s_-]?name\s+name\s*=\s*"([^"]+)"/i.exec(bodyRaw)
+        || /<tool\s+name\s*=\s*"([^"]+)"/i.exec(bodyRaw);
+      if (na) {
+        name = na[1].trim();
         const ag = /<arguments>\s*([\s\S]*?)\s*<\/arguments>/i.exec(bodyRaw);
         if (ag) {
           try { args = JSON.parse(ag[1]); }
@@ -142,8 +160,20 @@ function extractToolcallXml(text, allowed) {
       if (jm) {
         try {
           const o = JSON.parse(jm[0]);
-          name = o.name || o.tool;
+          name = o.name || o.tool || name;
           args = o.arguments || o.args || o.params || o.parameters || o.input || {};
+        } catch { /* 不是 JSON */ }
+      }
+    }
+
+    // 形态 B2：<tool_call name="pwsh">{"command":"dir"}</tool_call>
+    //         name 在属性上，body 是裸参数 JSON（没有 name 字段）
+    if (name && !Object.keys(args).length) {
+      const jm = bodyRaw.match(/\{[\s\S]*\}/);
+      if (jm) {
+        try {
+          const o = JSON.parse(jm[0]);
+          if (o && typeof o === 'object' && !o.name && !o.tool) args = o;
         } catch { /* 不是 JSON */ }
       }
     }
@@ -165,7 +195,7 @@ function extractToolcallXml(text, allowed) {
     });
     clean = clean.replace(m[0], '');
   }
-  clean = clean.replace(/<\/?tool[-_]?call\b[^>]*>/gi, '').replace(/\n{3,}/g, '\n\n').trim();
+  clean = clean.replace(/<\/?tool[\s_-]?call\b[^>]*>/gi, '').replace(/\n{3,}/g, '\n\n').trim();
   return { calls, clean };
 }
 
@@ -233,10 +263,11 @@ function extractBareJsonArgs(text, tools) {
 
 function extractCalls(text, tools) {
   const allowed = new Set((tools || []).map((t) => (t.function || t)?.name).filter(Boolean));
+  const defs = (tools || []).map((t) => t.function || t).filter((f) => f?.name);
   const calls = [];
 
   // 1) <toolcall> 形态（标准模式原生）
-  if (/<tool[-_]?call/i.test(text)) {
+  if (/<tool[\s_-]?call/i.test(text)) {
     const r = extractToolcallXml(text, allowed);
     if (r.calls.length) return r;
   }
@@ -247,7 +278,7 @@ function extractCalls(text, tools) {
     if (pseudo.length) {
       const idx = text.search(/<\/?\s*tool\s*call\s*>/i);
       let rest = text.replace(/<\/?\s*tool\s*call\s*>/gi, '');
-      const cut = rest.search(/<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML|<\/?\s*tool[-_]?call|invoke\s+name\s*=|parameter\s+name\s*=/i);
+      const cut = rest.search(/<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML|<\/?\s*tool[\s_-]?call|invoke\s+name\s*=|parameter\s+name\s*=/i);
       if (cut >= 0) rest = rest.slice(0, cut);
       return { calls: pseudo, clean: scrubMarkup(rest).trim() };
     }
@@ -289,30 +320,118 @@ function extractCalls(text, tools) {
 
   // 围栏块兜底
   if (!calls.length) {
-    const FENCE = /```([A-Za-z0-9_-]+)[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```/g;
+    // 语言名别名：模型常把 pwsh 写成 powershell / ps / shell / bash
+    const ALIAS = {
+      powershell: 'pwsh', ps: 'pwsh', ps1: 'pwsh', shell: 'pwsh', sh: 'pwsh',
+      cmd: 'pwsh', bat: 'pwsh', console: 'pwsh', posh: 'pwsh',
+    };
+    const resolveName = (s) => {
+      const t = String(s || '').trim().toLowerCase();
+      if (allowed.has(t)) return t;
+      const a = ALIAS[t];
+      if (a && allowed.has(a)) return a;
+      return null;
+    };
+
+    const FENCE = /```([\s\S]*?)```/g;
+    const fenced = [];
     let f;
     let acc = text;
     while ((f = FENCE.exec(text))) {
-      if (!allowed.has(f[1])) continue;
-      let args;
-      try { args = JSON.parse(f[2]); } catch { args = { command: f[2].trim() }; }
-      calls.push({ id: 'call_' + crypto.randomBytes(8).toString('hex'), type: 'function', function: { name: f[1], arguments: JSON.stringify(args) } });
-      acc = acc.replace(f[0], '');   // 围栏本身也要从正文里删掉，否则会既执行又显示代码块
+      const inner = (f[1] || '');
+      const nl = inner.indexOf('\n');
+      const info = (nl >= 0 ? inner.slice(0, nl) : inner).trim();
+      const body = (nl >= 0 ? inner.slice(nl + 1) : '').trim();
+      fenced.push({ raw: f[0], info, body });
     }
+
+    // 页面里单独出现的「<任意文字 pwsh>」标签，表示接下来这个块是 pwsh 调用
+    const hintName = (() => {
+      const TAG = /<([^<>]{1,40})>/g;
+      let m;
+      while ((m = TAG.exec(text))) {
+        for (const w of (m[1] || '').split(/[^A-Za-z0-9_-]+/)) {
+          const n = resolveName(w);
+          if (n) return n;
+        }
+      }
+      return null;
+    })();
+
+    for (const { raw, info, body } of fenced) {
+      if (!info && !body) continue;
+
+      let name = null;
+      let rest = '';
+
+      // 1) 信息串就是工具名：```pwsh\n dir C:\```
+      name = resolveName(info);
+      if (name) rest = body;
+
+      // 2) 信息串是「工具名: 命令」：```pwsh: dir C:\```
+      if (!name) {
+        const m = /^([A-Za-z_][A-Za-z0-9_-]*)\s*[:：]\s*([\s\S]*)$/.exec(info);
+        if (m) { const n = resolveName(m[1]); if (n) { name = n; rest = ((m[2] || '') + (body ? '\n' + body : '')).trim(); } }
+      }
+
+      // 3) 信息串为空，正文首行是「工具名: 命令」
+      if (!name && body) {
+        const m = /^([A-Za-z_][A-Za-z0-9_-]*)\s*[:：]\s*([\s\S]*)$/.exec(body);
+        if (m) { const n = resolveName(m[1]); if (n) { name = n; rest = (m[2] || '').trim(); } }
+      }
+
+      // 4) 语言名不认识，但前面出现过 <执行 pwsh> 这类提示
+      if (!name && hintName) { name = hintName; rest = body; }
+
+      if (!name || !rest) continue;
+
+      let args;
+      try { args = JSON.parse(rest); } catch { args = { command: rest }; }
+      if (!args || typeof args !== 'object' || Array.isArray(args)) args = { command: rest };
+
+      calls.push({ id: 'call_' + crypto.randomBytes(8).toString('hex'), type: 'function', function: { name, arguments: JSON.stringify(args) } });
+      acc = acc.replace(raw, '');   // 围栏本身也要从正文里删掉，否则会既执行又显示代码块
+    }
+
+    // 兜底：<tool>\ncommand: dir\n</tool> —— 参数以「键: 值」写在标签体内
+    if (!calls.length) {
+      const TAG = /<tool>\s*([\s\S]*?)\s*<\/tool>/gi;
+      let t;
+      while ((t = TAG.exec(text))) {
+        const inner = (t[1] || '').trim();
+        const kv = /^([A-Za-z_][A-Za-z0-9_-]*)\s*[:：]\s*([\s\S]*)$/.exec(inner);
+        if (!kv) continue;
+        const key = kv[1];
+        const val = (kv[2] || '').trim();
+        if (!key || !val) continue;
+
+        // 找哪个工具定义了 key 这个参数
+        const owner = defs.find((d) => key in (d.parameters?.properties || {}));
+        if (!owner) continue;
+
+        calls.push({ id: 'call_' + crypto.randomBytes(8).toString('hex'), type: 'function', function: { name: owner.name, arguments: JSON.stringify({ [key]: val }) } });
+        acc = acc.replace(t[0], '');
+      }
+    }
+
     if (calls.length) {
-      return { calls, clean: acc.replace(/<\/?system>[\s\S]*?<\/system>/gi, '').trim() };
+      acc = acc.replace(/<\/?tool[\s_-]?call\b[^>]*>/gi, '')
+               .replace(/<\/?tool>\s*<\/tool>/gi, '')
+               .replace(/<\/?system>[\s\S]*?<\/system>/gi, '')
+               .trim();
+      return { calls, clean: acc };
     }
   }
 
   // 裁切点：不只有 DSML 外壳，模型有时只输出 invoke/parameter 裸标签，
   // 那些也必须从正文里切掉，否则整段会糊到聊天里。
-  const CUT_RE = /<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML|<\/?tool[-_]?call|invoke\s+name\s*=|parameter\s+name\s*=|<\/?\s*parameter|<\/?\s*invoke/i;
+  const CUT_RE = /<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML|<\/?tool[\s_-]?call|invoke\s+name\s*=|parameter\s+name\s*=|<\/?\s*parameter|<\/?\s*invoke/i;
   let clean = text;
   const first = text.search(CUT_RE);
   if (first >= 0) {
     clean = text.slice(0, first).trim();
   }
-  clean = clean.replace(MARK, '').replace(/<\/?tool[-_]?call\b[^>]*>/gi, '').trim();
+  clean = clean.replace(MARK, '').replace(/<\/?tool[\s_-]?call\b[^>]*>/gi, '').trim();
   return { calls, clean: scrubMarkup(clean) };
 }
 

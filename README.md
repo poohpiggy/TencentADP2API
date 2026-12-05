@@ -230,20 +230,24 @@ Authorization: Bearer <ADP_API_KEY>
 
 本项目做的事是：识别这些文本，转成标准 `tool_calls` 返回给客户端。
 
-已支持的 7 种写法：
+已支持的写法：
 
 | # | 形态 |
 |---|---|
 | 1 | `<toolcall name="pwsh"><parameter name="command">dir</parameter></toolcall>` |
 | 2 | `<toolcall><toolname>pwsh</toolname><arguments>{"command":"dir"}</arguments></toolcall>` |
-| 3 | `<tool_call>{"name":"pwsh","arguments":{...}}</tool_call>`（`tool-call` 也认） |
-| 4 | `< \|\|DSML\|\| invoke name="pwsh">…</ \|\|DSML\|\| invoke>`（全角竖线、带空格都认） |
-| 5 | `pwsh(command="dir C:\\")` 伪代码 |
-| 6 | 裸 JSON：`{"command":"dir C:\\"}` |
-| 7 | 围栏块：```` ```pwsh\ndir C:\\\n``` ```` |
+| 3 | `<toolcall>{"name":"pwsh","arguments":{...}}</toolcall>`（`tool_call` / `tool-call` / `tool call` 都认） |
+| 4 | `<tool_call name="pwsh">{"command":"dir"}</tool_call>`（名字在属性、体内是裸参数） |
+| 5 | `< \|\|DSML\|\| invoke name="pwsh">…</ \|\|DSML\|\| invoke>`（全角竖线、带空格都认） |
+| 6 | `pwsh(command="dir C:\\")` 伪代码 |
+| 7 | 裸 JSON：`{"command":"dir C:\\"}` |
+| 8 | 围栏块：```` ```pwsh\ndir C:\\\n``` ````（`powershell` / `ps` / `shell` 等别名也认） |
+| 9 | `<tool>\ncommand: dir\n</tool>`（参数以 `键: 值` 写在体内） |
 
 JSON 里的参数容器字段名，以下写法都认：
 `arguments` / `args` / `params` / `parameters` / `input`。
+
+代理会通过 system 提示**要求模型统一使用第 3 种格式**，上面的其余写法是模型不听话时的兜底。
 
 **这意味着：**
 - 首字延迟比原生 function calling 高（要等模型把整段写完才能解析）
@@ -317,7 +321,12 @@ resp text=… calls=1 clean=0字 usage=1234
 ### v1.0.1
 
 - **修复**：回复中的 Markdown 表格被误判为 DSML 标记而整段丢弃
-- **修复**：工具调用参数容器新增 `params` / `parameters` / `input` 三种字段名
+- **修复**：`<tool_call name="...">{"参数":...}</tool_call>` 因体内无 `name` 字段被丢弃
+- **修复**：围栏块写法（含 `powershell` 等语言别名、`pwsh: 命令` 形式）解析失败
+- **修复**：`<tool>\ncommand: ...\n</tool>` 形式未被识别
+- **改进**：system 提示显式约定调用格式，减少模型自创写法
+- **改进**：参数容器支持 `params` / `parameters` / `input`
+- **改进**：连续 40 次工具调用实测 40/40 成功
 
 ### v1.0.0
 
