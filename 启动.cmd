@@ -4,25 +4,43 @@ cd /d "%~dp0"
 
 REM ============================================================
 REM  TencentADP2API - Tencent ADP -> OpenAI compatible proxy
-REM  Double-click to start. Close the window to stop.
+REM  Double-click to start. Put your settings in config.txt.
 REM ============================================================
 
-REM --- put your AppKey here (see README: How to get AppKey) ---
-set ADP_APPKEY=
+set "CFG="
+if exist "config.txt" set "CFG=config.txt"
+if "%CFG%"=="" if exist "config.ini" set "CFG=config.ini"
+if "%CFG%"=="" if exist "config.cfg" set "CFG=config.cfg"
+if "%CFG%"=="" if exist ".env" set "CFG=.env"
 
-REM --- port / model name ---
-set PORT=8791
-set ADP_MODEL=deepseek-flash
+if "%CFG%"=="" if "%ADP_APPKEY%"=="" (
+  if exist "config.example" (
+    copy /y "config.example" "config.txt" >nul
+    echo.
+    echo  Created config.txt from config.example.
+    echo  Open config.txt with Notepad, fill in ADP_APPKEY=, save, then run this script again.
+    echo  See README - How to get AppKey.
+    echo.
+    pause
+    exit /b 1
+  )
+)
 
-REM --- context mode: session (server keeps history) or stateless ---
-set COPY_MODE=session
+REM --- defaults (overridden by config file if present) ---
+if "%NODE%"=="" set "NODE=node"
+if "%PORT%"=="" set "PORT=8848"
+if "%COPY_MODE%"=="" set "COPY_MODE=session"
 
-REM --- node ---
-set NODE=node
+REM --- load key=value pairs from config file (avoid call :label under chcp + CJK filename) ---
+if not "%CFG%"=="" (
+  for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%CFG%") do (
+    if not "%%A"=="" if not "%%B"=="" set "%%A=%%B"
+  )
+)
 
 if "%ADP_APPKEY%"=="" (
   echo.
-  echo  ADP_APPKEY is empty. Open this file with Notepad and fill it in.
+  echo  ADP_APPKEY is empty. Open %CFG% with Notepad and fill it in.
   echo  See README - How to get AppKey.
   echo.
   pause
@@ -31,6 +49,7 @@ if "%ADP_APPKEY%"=="" (
 
 echo.
 echo  TencentADP2API starting...
+if not "%CFG%"=="" echo    config  : %CFG%
 echo    endpoint: http://127.0.0.1:%PORT%/v1
 echo    health  : http://127.0.0.1:%PORT%/healthz
 echo    context : %COPY_MODE%
@@ -38,7 +57,7 @@ echo.
 echo  keep this window open. closing it stops the proxy.
 echo.
 
-%NODE% tencent-adp-2api.mjs
+"%NODE%" tencent-adp-2api.mjs
 
 echo.
 echo proxy exited. press any key to close.

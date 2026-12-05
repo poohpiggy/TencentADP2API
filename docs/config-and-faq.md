@@ -1,0 +1,82 @@
+# 配置项、故障排查与更新记录
+
+## 配置项
+
+在 `config.txt`（也支持 `config.ini` / `config.cfg` / `.env`）里修改，或通过系统环境变量传入（系统环境变量优先级更高）：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `ADP_APPKEY` | 必填 | 应用密钥。没填会直接拒绝启动 |
+| `PORT` | `8848` | 监听端口 |
+| `HOST` | `127.0.0.1` | 改 `0.0.0.0` 可局域网访问 |
+| `PROXY_KEY` | 空 | 设了之后客户端要带 `Authorization: Bearer <值>` |
+| `ADP_MODEL` | `deepseek-flash` | 客户端里显示的模型名 |
+| `COPY_MODE` | `stateless`（`config.example` 默认 `session`） | `session` = 服务端记上下文；`stateless` = 每轮重发历史 |
+| `NODE` | `node` | `启动.cmd` 使用的 Node.js 路径（未加 PATH 时可填 `node.exe` 完整路径） |
+| `ADP_MAX_SESSIONS` | `500` | `session` 模式下最多记多少个会话，超了按 LRU 淘汰最早的 |
+| `ADP_IDLE_MS` | `90000` | 上游多少毫秒无有效正文/思考输出就判定假死并中断 |
+| `ADP_THROTTLE` | `5` | 上游分片节流（毫秒），调大更省流量、更不流畅 |
+| `ADP_MAX_CONCURRENT` | `3` | 上游同时在途请求上限（防 `460011`；`0` 表示不限制） |
+| `ADP_MIN_INTERVAL_MS` | `350` | 发往上游请求的最小启动间隔（毫秒），用于平滑突发并发 |
+| `ADP_MAX_RETRIES` | `4` | 未吐首字前遇到 `460011` / `429` 时的最大自动退避重试次数 |
+| `ADP_RETRY_BASE_MS` | `2500` | 触发限流后的全局冷却基础时长（毫秒，连续触发时指数退避） |
+| `ADP_SSE_URL` | 平台默认地址 | 换接口地址时用，一般不用改 |
+
+调试开关（平时不用开）：`ADP_DEBUG=1` 打印解析失败原文，`ADP_DUMP_HEADERS=1` 打印请求头。
+
+---
+
+## 故障排查
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `4505004 应用密钥无效` | 密钥错 / 应用没发布 | 重新复制 128 位 AppKey；确认已发布 |
+| `上游思考 XXXX 字后被平台断流` | 单轮上下文过大或推理强度设「高」导致思考超平台超时线 | 控制台推理强度改「轻度」，或新开会话精简上下文 |
+| `460011 超出并发数限制` / `429` | 突发请求触发上游限流 | 代理已内置并发控制与重试；仍触发可调大 `ADP_MIN_INTERVAL_MS` 或降低 `ADP_MAX_CONCURRENT` |
+| 回复里出现 `< \|\|DSML \|\|` 等标记 | 模型发明了新写法 | 提 issue 并附上原文 |
+| “工具没有返回结果”、反复重试 | 工具结果没回传 | 更新到最新版本 |
+| 首句回“请告诉我需要完成的任务” | 客户端注入的元信息被当成提问 | 更新到最新版本 |
+| 端口被占用 | `8848` 冲突 | 在 `config.txt` 里改 `PORT` |
+| 客户端报 404 | Base URL 少了 `/v1` | 补上 `/v1` |
+
+终端日志每次请求都会打印 `req` / `resp`：
+
+```
+req content=… system=… tools=33 useTools=true stream=true ctx=session
+resp text=… think=… calls=1 clean=0字 usage=1234 system=sent
+```
+
+---
+
+## 兼容性与已知限制
+
+- **客户端适配**：以 **[DSH](https://github.com/deepseek-ai/deepseek-harness)** 为主，内部含针对 DSH 的元信息剥离（`<ctx>`、`<system-reminder>`、`Time sampled while…`）与首句会话识别；其他客户端（Cherry Studio / ChatBox / Codex CLI / Cline 等）未系统验证。
+- **接口版本**：当前基于 `/v1/qbot/chat/sse`（官方标注 **2026-12-31 下线**），新版 `/adp/v2/chat` 迁移规划中。
+- **采样参数 / 模型选择**：温度、`max_tokens` 与底层模型由平台应用配置决定，请求里的字段会被忽略。
+- **多模态**：当前仅支持纯文本，不支持直接传本地图片给上游。
+- **缓存命中率**：平台不返回，客户端显示 0% 属正常现象。
+
+---
+
+## 更新记录
+
+### v1.0.2
+
+- **修复**：上游并发限流 `460011` —— 增加全局在途并发上限（`ADP_MAX_CONCURRENT=3`）、平滑发车间隔（`ADP_MIN_INTERVAL_MS=350`）与遇限流全局冷却（首字前自动重试，耗尽返回标准 HTTP `429`）
+- **修复**：工具调用兼容参数拍平在顶层（如 `{"name":"pwsh","command":"dir"}`）以及 `arguments` 为 JSON 字符串的写法
+- **修复**：工具参数中的 `<...>`（泛型、HTML、比较运算符等）不再被误删
+- **修复**：`stateless` 模式下 `flatten()` 保留 `assistant.tool_calls`
+- **修复**：优化流式 `tool_calls` 发送（标准 `<toolcall>` 提前发 header、收尾复用同 ID 补发参数，消除错位并改善前台状态显示）；优化 `takeSafe` 放行普通反引号与尖括号、防长参数泄漏；工具清单附带参数类型与对象子字段结构
+- **修复**：上游假死时忽略心跳空帧、严格按有效内容输出判定空闲超时；0 字正文断流时明确返回 `upstream_error` 不再静默结束
+- **改进**：独立配置文件支持（`config.txt` / `config.ini` / `config.cfg` / `.env`），默认端口调整为 `8848`；补充流式首块 `role: assistant`、中文启动错误提示与 `sessions` LRU 上限
+
+### v1.0.1
+
+- **修复**：Markdown 表格被误判为 DSML 标记丢弃、`<tool_call name="...">` 体内无 `name` 被丢弃、围栏块与 `<tool>` 键值对解析
+- **改进**：system 提示显式约定调用格式，参数容器支持 `params` / `parameters` / `input`
+
+### v1.0.0
+
+- 首个公开版本：OpenAI 兼容接口、流式输出、基础工具调用文本桥接
+
+[← 返回首页](../README.md)
