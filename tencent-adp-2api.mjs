@@ -367,7 +367,7 @@ const server = http.createServer(async (req, res) => {
       // 以可疑字符开头：先扣着；确认不像标记才放行大部分
       if (buf.length > 800) {
         // 整段里只要出现标记痕迹（含带空格的竖线），就一直扣到结尾
-        if (/DSML|tool[-_]?call|invoke\s+name|parameter\s+name|(?:[|｜]\s*){2}/i.test(buf)) return '';
+        if (/DSML|tool[-_]?call|invoke\s+name|parameter\s+name|<\s*(?:[|｜]\s*){2}/i.test(buf)) return '';
         return buf.slice(0, buf.length - 60);
       }
       return '';
@@ -464,7 +464,7 @@ const server = http.createServer(async (req, res) => {
       // 另外，即使没解析出调用，只要尾巴里还有标记痕迹，也整段丢弃——
       // 只删标记会留下参数里的脚本内容，那就是用户看到的"一大坨"。
       if (!finalCalls.length) {
-        const hasMark = /DSML|tool[-_]?call|invoke\s+name|parameter\s+name|(?:[|｜]\s*){2}/i.test(pendingText);
+        const hasMark = /DSML|tool[-_]?call|invoke\s+name|parameter\s+name|<\s*(?:[|｜]\s*){2}/i.test(pendingText);
         if (hasMark) {
           log(`⚠ 尾巴里还有标记但没解析出调用，已丢弃（${pendingText.length} 字）: ${JSON.stringify(pendingText.slice(0, 200))}`);
         } else {

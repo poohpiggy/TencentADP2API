@@ -143,7 +143,7 @@ function extractToolcallXml(text, allowed) {
         try {
           const o = JSON.parse(jm[0]);
           name = o.name || o.tool;
-          args = o.arguments || o.args || {};
+          args = o.arguments || o.args || o.params || o.parameters || o.input || {};
         } catch { /* 不是 JSON */ }
       }
     }

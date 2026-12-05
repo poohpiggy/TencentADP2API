@@ -242,6 +242,9 @@ Authorization: Bearer <ADP_API_KEY>
 | 6 | 裸 JSON：`{"command":"dir C:\\"}` |
 | 7 | 围栏块：```` ```pwsh\ndir C:\\\n``` ```` |
 
+JSON 里的参数容器字段名，以下写法都认：
+`arguments` / `args` / `params` / `parameters` / `input`。
+
 **这意味着：**
 - 首字延迟比原生 function calling 高（要等模型把整段写完才能解析）
 - 极端情况下模型会发明新写法，代理解析不了就只能降级成纯文本回答
@@ -306,6 +309,19 @@ resp text=… calls=1 clean=0字 usage=1234
 | `启动.cmd` | Windows 启动脚本（GBK + CRLF） |
 | `config.example` | 配置项示例 |
 | `docs/img/` | AppKey 获取流程截图 |
+
+---
+
+## 更新记录
+
+### v1.0.1
+
+- **修复**：回复中的 Markdown 表格被误判为 DSML 标记而整段丢弃
+- **修复**：工具调用参数容器新增 `params` / `parameters` / `input` 三种字段名
+
+### v1.0.0
+
+- 首个公开版本：OpenAI 兼容接口、流式输出、7 种工具调用文本格式解析
 
 ---
 
