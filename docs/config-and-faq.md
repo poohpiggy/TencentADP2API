@@ -16,7 +16,8 @@
 | `ADP_MAX_SESSIONS` | `500` | `session` 模式下最多记多少个会话，超了按 LRU 淘汰最早的 |
 | `ADP_IDLE_MS` | `90000` | 上游多少毫秒无有效正文/思考输出就判定假死并中断 |
 | `ADP_THINK_HANG_MS` | `25000` | 思考已停止但迟迟未出正文时的假死判定阈值（毫秒） |
-| `ADP_THINK_RETRIES` | `1` | 思考后假死未出正文时自动附带精简提示重试的次数 |
+| `ADP_THINK_RETRIES` | `1` | 思考后假死/断流未出正文时自动附带精简提示重试的次数 |
+| `ADP_MAX_THINK_CHARS` | `12000` | 单轮思考字数上限（超限自动刹车并带草稿结论重试；设为 `0` 关闭） |
 | `ADP_THROTTLE` | `5` | 上游分片节流（毫秒），调大更省流量、更不流畅 |
 | `ADP_MAX_CONCURRENT` | `3` | 上游同时在途请求上限（防 `460011`；`0` 表示不限制） |
 | `ADP_MIN_INTERVAL_MS` | `350` | 发往上游请求的最小启动间隔（毫秒），用于平滑突发并发 |
@@ -52,6 +53,7 @@ resp text=… think=… calls=1 clean=0字 usage=1234 system=sent
 
 ## 兼容性与已知限制
 
+- **适用范围**：受限于教育版平台单轮思考时长与输出截断上限（实测约 1.6 万字）、控制台 50 轮上下文记忆以及文本级工具桥接，**适合日常辅助与中小型任务，不适合大型多文件工程项目**（大项目建议使用原生 function calling 网关或关闭深度思考拆步执行）。
 - **客户端适配**：以 **[DSH](https://github.com/deepseek-ai/deepseek-harness)** 为主，内部含针对 DSH 的元信息剥离（`<ctx>`、`<system-reminder>`、`Time sampled while…`）与首句会话识别；其他客户端（Cherry Studio / ChatBox / Codex CLI / Cline 等）未系统验证。
 - **接口版本**：当前基于 `/v1/qbot/chat/sse`（官方标注 **2026-12-31 下线**），新版 `/adp/v2/chat` 迁移规划中。
 - **采样参数 / 模型选择**：温度、`max_tokens` 与底层模型由平台应用配置决定，请求里的字段会被忽略。
@@ -64,10 +66,12 @@ resp text=… think=… calls=1 clean=0字 usage=1234 system=sent
 
 ### v1.0.3
 
-- **修复**：优化工具调用时的思考约束提示，禁止在思考中草拟完整代码/SVG/HTML/长文本，降低触发平台思考超时的概率
-- **修复**：新增思考后假死检测（`ADP_THINK_HANG_MS=25000`）与自动救场重试（`ADP_THINK_RETRIES=1`），思考后无论是假死还是主动断流未出正文，均带思考末尾草稿切新会话自动精简重试
-- **修复**：`parsers.mjs` 新增容错 JSON 解析，自动转义大段代码/HTML 参数里的裸换行符与控制字符，避免 `invalid arguments`
-- **改进**：清理主程序顶部注释
+- **修复**：客户端中途点停止/断连时改为监听 `res.close` + `req.aborted`，立即 `reader.cancel()` 中止云端上游请求并释放并发槽位（修复 Node 18+ 下 `req.close` 在读完 body 后即触发导致无法取消上游的问题）
+- **修复**：新增思考字数主动刹车（`ADP_MAX_THINK_CHARS=12000`，设 `0` 关闭）、思考后假死检测（`ADP_THINK_HANG_MS=25000`）与自动救场重试（`ADP_THINK_RETRIES=1`），思考超长/假死/断流均自动带草稿切新会话重试
+- **修复**：单次 `<toolcall>` 输出撞平台 ~1.6 万字截断线（`usage=0`）时，自动要求模型精简为 6000 字内骨架重试并复用已发出的 `file_path`；空 DSML 外壳自动重试一次
+- **修复**：`parsers.mjs` 升级多字段容错 JSON 修复（兼容 `write` 与 `edit` 多字段裸换行及漏转义双引号），并自动解包 DSML `parameter name="arguments"` 嵌套 JSON
+- **修复**：`session` 模式重启代理后若命中已有历史，自动用紧凑历史（`flattenCompact`）续传新会话不再失忆
+- **改进**：补齐 OpenAI 兼容细节（流式 15s `: ping` 心跳、`developer` 角色、`tool_choice` 强制指定、`response_format`、`GET /v1/models/:id`、标准错误体与 `file_path` 提前显示）；清理主程序顶部注释
 
 ### v1.0.2
 

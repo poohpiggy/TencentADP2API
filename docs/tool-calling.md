@@ -38,7 +38,7 @@ Authorization: Bearer <ADP_API_KEY>
 | 2 | `<toolcall><toolname>pwsh</toolname><arguments>{"command":"dir"}</arguments></toolcall>` |
 | 3 | `<toolcall>{"name":"pwsh","arguments":{...}}</toolcall>`（`tool_call` / `tool-call` / `tool call`、参数直接拍平在顶层如 `{"name":"pwsh","command":"dir"}`、或 `arguments` 为 JSON 字符串都认） |
 | 4 | `<tool_call name="pwsh">{"command":"dir"}</tool_call>`（名字在属性、体内是裸参数） |
-| 5 | `< \|\|DSML\|\| invoke name="pwsh">…</ \|\|DSML\|\| invoke>`（全角竖线、带空格都认） |
+| 5 | `< \|\|DSML\|\| invoke name="pwsh">…</ \|\|DSML\|\| invoke>`（全角竖线、带空格、或把 JSON 参数包在 `parameter name="arguments"` 里都认） |
 | 6 | `pwsh(command="dir C:\\")` 伪代码 |
 | 7 | 裸 JSON：`{"command":"dir C:\\"}` |
 | 8 | 围栏块：```` ```pwsh\ndir C:\\\n``` ````（`powershell` / `ps` / `shell` 等别名也认） |

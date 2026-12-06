@@ -74,6 +74,17 @@ function filterUsableCalls(calls, tools) {
 
     // 再洗一遍每个参数，防止标记混进命令里被执行
     const props = def.parameters?.properties || {};
+    // 兼容 DSML 等格式把完整参数包在 <parameter name="arguments">{...}</parameter> 里
+    for (const wk of ['arguments', 'args', 'params', 'parameters', 'input']) {
+      if (wk in args && !(wk in props)) {
+        const inner = typeof args[wk] === 'string' ? parseJsonLoose(args[wk]) : args[wk];
+        if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+          delete args[wk];
+          args = { ...inner, ...args };
+          break;
+        }
+      }
+    }
     const cleaned = {};
     for (const [k, v] of Object.entries(args)) {
       let val = typeof v === 'string' ? sanitizeArg(v) : v;
@@ -129,32 +140,90 @@ function filterUsableCalls(calls, tools) {
   return out;
 }
 
-/** 容错 JSON 解析：模型写大段代码/HTML 时常在字符串里直接换行，先原样解析，失败再转义字符串内裸控制字符 */
+/** 容错 JSON 解析：模型写大段代码/HTML 时常在字符串里直接换行或漏转义引号，先原样解析，失败再逐层修复 */
 function parseJsonLoose(raw) {
   const s = String(raw || '').trim();
   if (!s) return null;
   try { return JSON.parse(s); } catch { /* 走容错修复 */ }
-  let out = '';
-  let inStr = false;
-  let esc = false;
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (inStr) {
-      if (esc) { out += c; esc = false; continue; }
-      if (c === '\\') { out += c; esc = true; continue; }
-      if (c === '"') { out += c; inStr = false; continue; }
-      if (c === '\n') { out += '\\n'; continue; }
-      if (c === '\r') { out += '\\r'; continue; }
-      if (c === '\t') { out += '\\t'; continue; }
-      const code = c.charCodeAt(0);
-      if (code < 0x20) { out += `\\u${code.toString(16).padStart(4, '0')}`; continue; }
-      out += c;
-    } else {
-      if (c === '"') inStr = true;
-      out += c;
+
+  const escapeCtrlInStrings = (str) => {
+    let out = '';
+    let inStr = false;
+    let esc = false;
+    for (let i = 0; i < str.length; i++) {
+      const c = str[i];
+      if (inStr) {
+        if (esc) { out += c; esc = false; continue; }
+        if (c === '\\') { out += c; esc = true; continue; }
+        if (c === '"') { out += c; inStr = false; continue; }
+        if (c === '\n') { out += '\\n'; continue; }
+        if (c === '\r') { out += '\\r'; continue; }
+        if (c === '\t') { out += '\\t'; continue; }
+        const code = c.charCodeAt(0);
+        if (code < 0x20) { out += `\\u${code.toString(16).padStart(4, '0')}`; continue; }
+        out += c;
+      } else {
+        if (c === '"') inStr = true;
+        out += c;
+      }
+    }
+    return out;
+  };
+
+  try { return JSON.parse(escapeCtrlInStrings(s)); } catch { /* 继续尝试修复大字符串里漏转义的引号 */ }
+
+  // 把一段字符串内容里未转义的 " 转义成 \"（保留原本已转义的 \"）
+  const escapeUnescapedQuotes = (inner) => {
+    let out = '';
+    for (let i = 0; i < inner.length; i++) {
+      const c = inner[i];
+      if (c === '\\') {
+        out += c + (inner[i + 1] ?? '');
+        i++;
+      } else if (c === '"') {
+        out += '\\"';
+      } else {
+        out += c;
+      }
+    }
+    return out;
+  };
+
+  // 多字段修复：常见于 edit(file_path, old_string, new_string) 或 write(file_path, content)，
+  // 按 {"key":" / ,"key":" 定位每个字符串字段的值区间，逐段修复漏转义引号。
+  const tailClose = s.match(/"\s*\}+\s*$/);
+  if (tailClose) {
+    const fieldRe = /(?:^|\{|,)\s*"([A-Za-z_][A-Za-z0-9_]*)"\s*:\s*"/g;
+    const fields = [];
+    let m;
+    while ((m = fieldRe.exec(s))) {
+      const valStart = m.index + m[0].length;
+      if (valStart <= tailClose.index) fields.push({ key: m[1], matchStart: m.index, valStart });
+    }
+    if (fields.length) {
+      let rebuilt = '';
+      let cursor = 0;
+      for (let i = 0; i < fields.length; i++) {
+        const f = fields[i];
+        let valEnd;
+        if (i + 1 < fields.length) {
+          // 定位当前字段的闭合引号：紧贴逗号 ',' 之前（兼容中间隔了 "arguments":{ 嵌套壳的情况）
+          const beforeNext = s.slice(f.valStart, fields[i + 1].matchStart);
+          const sep = beforeNext.match(/^([\s\S]*)"\s*(?:,\s*(?:"[A-Za-z_][A-Za-z0-9_]*"\s*:\s*\{\s*)?)?$/);
+          if (!sep) continue;
+          valEnd = f.valStart + sep[1].length;
+        } else {
+          valEnd = tailClose.index;
+        }
+        if (valEnd < f.valStart) continue;
+        rebuilt += s.slice(cursor, f.valStart) + escapeUnescapedQuotes(s.slice(f.valStart, valEnd));
+        cursor = valEnd;
+      }
+      rebuilt += s.slice(cursor);
+      try { return JSON.parse(escapeCtrlInStrings(rebuilt)); } catch { /* ignore */ }
     }
   }
-  try { return JSON.parse(out); } catch { return null; }
+  return null;
 }
 
 function extractToolcallXml(text, allowed) {
