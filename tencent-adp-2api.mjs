@@ -1,20 +1,15 @@
 #!/usr/bin/env node
 /**
- * ADP → OpenAI 兼容代理（Copy 版：官方 API 体验）
+ * TencentADP2API — 腾讯 ADP → OpenAI 兼容代理
  * ---------------------------------------------------------------
- * 目标：对客户端就像官方 OpenAI 接口——包括工具调用。
+ * 零依赖、单进程、Node.js 18+，主要面向 DSH（文本级工具调用桥接）。
  *
- *   - system 提示词透传（走 ADP 的 system_role 字段）
- *   - 工具调用按官方风格流式返回：先给 name，再逐片给 arguments，最后 finish_reason=tool_calls
- *   - 正文边生成边推（遇到可能的标记先扣住，确认不是再补发）
- *   - 真实 usage
+ *   - system 提示词透传（system_role）
+ *   - 工具调用文本解析与 Schema 类型纠正（见 parsers.mjs）
+ *   - 并发门禁 + 平滑发车 + 460011 退避重试 + 思考假死自动恢复
+ *   - 上下文模式（COPY_MODE）：session（服务端记忆）/ stateless（全量历史）
  *
- * 上下文模式（COPY_MODE）：
- *   stateless  每次新会话，客户端重发完整历史（默认，等价官方语义）
- *   session    复用服务端会话，只发最后一条
- *
- * 环境变量：ADP_APPKEY（必填）、PORT（8848）、ADP_MODEL（deepseek-flash）、PROXY_KEY、COPY_MODE
- *          自动读取同目录 config.txt / config.ini / config.cfg / .env（系统环境变量优先）
+ * 自动读取同目录 config.txt / config.ini / config.cfg / .env（系统环境变量优先）
  */
 
 import http from 'node:http';
@@ -243,7 +238,9 @@ function buildToolBlock(tools) {
     + '<toolcall>\n{"name": "工具名", "arguments": {"参数名": "参数值"}}\n</toolcall>\n'
     + '\n一次要调用多个工具就写多个 <toolcall> 块。普通对话直接回答，不要写 <toolcall>。'
     + '\n注意：当前接口仅支持纯文本，不支持直接查看图片，请勿调用读取图片类工具。'
-    + '\n注意：平台对单次请求有超时限制，单轮思考过长会被断流。请保持思考简洁、避免反复推演；遇到复杂任务（如多文档分析、编写大文件）请拆成多轮小步推进，先完成一步或输出阶段进展，不要在单轮里一次性硬算到底。';
+    + '\n注意：平台对单次请求有思考时长限制，单轮思考过长会直接断流失败：'
+    + '\n- 严禁在思考（thinking）中草拟完整代码、SVG、HTML、坐标细节或长文本；思考只列 3～5 行简短提纲（控制在几百字内），具体内容直接在正文或 <toolcall> 参数里边写边输出。'
+    + '\n- 遇到复杂任务（如多文档分析、编写大文件）请拆成多轮小步推进，先完成一步或输出阶段进展，不要在单轮里一次性硬算到底。';
 }
 
 async function chat({ content, systemRole, signal, onText, onThink, sessionKey }) {
@@ -296,20 +293,25 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey }
   let echoed = false;
 
   // 上游偶尔会"假死"：不再吐有效正文/思考，但不断连（甚至继续发心跳空帧）。
-  // 只在收到真实 reply/thought 时刷新 lastActivityAt，避免心跳空帧把空闲超时骗过去。
+  // 只在收到真实 reply/thought 时刷新 lastActivityAt，避免心跳空帧把空闲超时骗过去；
+  // 思考已结束但迟迟不吐正文时，用更短的 THINK_HANG_MS 及时止损，不必干等 90 秒。
   const IDLE_MS = Number(ENV.ADP_IDLE_MS || 90000);
+  const THINK_HANG_MS = Number(ENV.ADP_THINK_HANG_MS || 25000);
   let lastActivityAt = Date.now();
   const reader = r.body.getReader();
-  const makeIdleErr = () => {
+  const activeIdleMs = () => (think && !text ? Math.min(IDLE_MS, THINK_HANG_MS) : IDLE_MS);
+  const makeIdleErr = (limit) => {
     const err = new Error('upstream idle timeout');
     err.code = 'IDLE';
+    err.limit = limit;
     return err;
   };
   const readChunk = () => {
-    const remain = IDLE_MS - (Date.now() - lastActivityAt);
-    if (remain <= 0) return Promise.reject(makeIdleErr());
+    const limit = activeIdleMs();
+    const remain = limit - (Date.now() - lastActivityAt);
+    if (remain <= 0) return Promise.reject(makeIdleErr(limit));
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(makeIdleErr()), remain);
+      const timer = setTimeout(() => reject(makeIdleErr(limit)), remain);
       reader.read().then(
         (v) => { clearTimeout(timer); resolve(v); },
         (e) => { clearTimeout(timer); reject(e); }
@@ -377,14 +379,15 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey }
       const { value, done } = await readChunk();
       if (done) break;
       handleFrames(split(dec.decode(value, { stream: true })));
-      if (Date.now() - lastActivityAt >= IDLE_MS) throw makeIdleErr();
+      const limit = activeIdleMs();
+      if (Date.now() - lastActivityAt >= limit) throw makeIdleErr(limit);
     }
     // 冲掉解码器与 SSE 缓冲区里最后一帧（防尾部缺少 \n\n 时丢 usage/正文）
     handleFrames(split(dec.decode(), true));
   } catch (e) {
     if (e && e.code === 'IDLE') {
       idleTimedOut = true;
-      log(`⚠ 上游 ${IDLE_MS}ms 无有效内容输出，按超时收尾（正文 ${text.length} 字 / 思考 ${think.length} 字）`);
+      log(`⚠ 上游 ${e.limit || IDLE_MS}ms 无有效内容输出，按超时收尾（正文 ${text.length} 字 / 思考 ${think.length} 字）`);
       try { await reader.cancel(); } catch { /* ignore */ }
     } else {
       throw e;
@@ -396,7 +399,10 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey }
 
 /** 带全局门禁与首字前 460011 自动退避重试的 chat 包装 */
 async function chatWithGate(opts) {
+  const THINK_RETRIES = Number(ENV.ADP_THINK_RETRIES ?? 1);
   let emittedAny = false;
+  let thinkRetries = 0;
+  let curContent = opts.content;
   const wrapped = {
     ...opts,
     onText: (d, full) => { emittedAny = true; opts.onText?.(d, full); },
@@ -406,10 +412,18 @@ async function chatWithGate(opts) {
   for (let attempt = 0; ; attempt++) {
     await acquireSlot(opts.signal);
     try {
-      const res = await chat(wrapped);
+      const res = await chat({ ...wrapped, content: curContent });
       // 上游偶发 0 字秒断（既无正文、无思考也无 usage），在未向客户端输出任何内容前自动重试一次
       if (!res.text && !res.think && !res.usage && !emittedAny && attempt < 1) {
         log('⚠ 上游返回空流（0 字无 usage），自动重试一次');
+        continue;
+      }
+      // 思考过长导致平台假死未吐正文时，附带精简思考提示自动救场重试
+      if (!res.text && res.think && !res.usage && res.idleTimedOut && thinkRetries < THINK_RETRIES) {
+        thinkRetries++;
+        log(`⚠ 上游思考 ${res.think.length} 字后假死未出正文，附带精简思考提示自动重试（${thinkRetries}/${THINK_RETRIES}）`);
+        opts.onThink?.('\n\n[代理提示：上游思考过长未出正文，正在自动精简重试…]\n\n');
+        curContent = `${opts.content}\n\n[系统提示：上一轮因思考过长被平台中断，未输出正文。请跳过长思考（思考不超过 200 字，严禁在思考中草拟代码或大段内容），直接输出最终正文或 <toolcall> 工具调用！]`;
         continue;
       }
       rateLimitStreak = 0;
