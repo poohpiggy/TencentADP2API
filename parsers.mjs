@@ -129,6 +129,34 @@ function filterUsableCalls(calls, tools) {
   return out;
 }
 
+/** 容错 JSON 解析：模型写大段代码/HTML 时常在字符串里直接换行，先原样解析，失败再转义字符串内裸控制字符 */
+function parseJsonLoose(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  try { return JSON.parse(s); } catch { /* 走容错修复 */ }
+  let out = '';
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (inStr) {
+      if (esc) { out += c; esc = false; continue; }
+      if (c === '\\') { out += c; esc = true; continue; }
+      if (c === '"') { out += c; inStr = false; continue; }
+      if (c === '\n') { out += '\\n'; continue; }
+      if (c === '\r') { out += '\\r'; continue; }
+      if (c === '\t') { out += '\\t'; continue; }
+      const code = c.charCodeAt(0);
+      if (code < 0x20) { out += `\\u${code.toString(16).padStart(4, '0')}`; continue; }
+      out += c;
+    } else {
+      if (c === '"') inStr = true;
+      out += c;
+    }
+  }
+  try { return JSON.parse(out); } catch { return null; }
+}
+
 function extractToolcallXml(text, allowed) {
   const calls = [];
   let clean = text;
@@ -147,11 +175,8 @@ function extractToolcallXml(text, allowed) {
         name = tn[1].trim();
         const ag = /<arguments>\s*([\s\S]*?)\s*<\/arguments>/i.exec(bodyRaw);
         if (ag) {
-          try { args = JSON.parse(ag[1]); }
-          catch {
-            const jm2 = ag[1].match(/\{[\s\S]*\}/);
-            if (jm2) { try { args = JSON.parse(jm2[0]); } catch { /* ignore */ } }
-          }
+          const parsed = parseJsonLoose(ag[1]) || parseJsonLoose(ag[1].match(/\{[\s\S]*\}/)?.[0]);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed;
         }
       }
     }
@@ -165,11 +190,8 @@ function extractToolcallXml(text, allowed) {
         name = na[1].trim();
         const ag = /<arguments>\s*([\s\S]*?)\s*<\/arguments>/i.exec(bodyRaw);
         if (ag) {
-          try { args = JSON.parse(ag[1]); }
-          catch {
-            const jm2 = ag[1].match(/\{[\s\S]*\}/);
-            if (jm2) { try { args = JSON.parse(jm2[0]); } catch { /* ignore */ } }
-          }
+          const parsed = parseJsonLoose(ag[1]) || parseJsonLoose(ag[1].match(/\{[\s\S]*\}/)?.[0]);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed;
         }
       }
     }
@@ -179,26 +201,24 @@ function extractToolcallXml(text, allowed) {
       // 兼容：arguments 为 JSON 字符串；或参数直接拍平在顶层 {"name":"pwsh","command":"..."}
       const jm = bodyRaw.match(/\{[\s\S]*\}/);
       if (jm) {
-        try {
-          const o = JSON.parse(jm[0]);
-          if (o && typeof o === 'object' && !Array.isArray(o)) {
-            name = o.name || o.tool || name;
-            let rawArgs = o.arguments ?? o.args ?? o.params ?? o.parameters ?? o.input;
-            if (typeof rawArgs === 'string') {
-              try { rawArgs = JSON.parse(rawArgs); } catch { /* 保持原值 */ }
-            }
-            if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
-              args = rawArgs;
-            } else {
-              const flat = {};
-              for (const [k, v] of Object.entries(o)) {
-                if (k === 'name' || k === 'tool') continue;
-                flat[k] = v;
-              }
-              if (Object.keys(flat).length) args = flat;
-            }
+        const o = parseJsonLoose(jm[0]);
+        if (o && typeof o === 'object' && !Array.isArray(o)) {
+          name = o.name || o.tool || name;
+          let rawArgs = o.arguments ?? o.args ?? o.params ?? o.parameters ?? o.input;
+          if (typeof rawArgs === 'string') {
+            rawArgs = parseJsonLoose(rawArgs) ?? rawArgs;
           }
-        } catch { /* 不是 JSON */ }
+          if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+            args = rawArgs;
+          } else {
+            const flat = {};
+            for (const [k, v] of Object.entries(o)) {
+              if (k === 'name' || k === 'tool') continue;
+              flat[k] = v;
+            }
+            if (Object.keys(flat).length) args = flat;
+          }
+        }
       }
     }
 
@@ -207,10 +227,8 @@ function extractToolcallXml(text, allowed) {
     if (name && !Object.keys(args).length) {
       const jm = bodyRaw.match(/\{[\s\S]*\}/);
       if (jm) {
-        try {
-          const o = JSON.parse(jm[0]);
-          if (o && typeof o === 'object' && !o.name && !o.tool) args = o;
-        } catch { /* 不是 JSON */ }
+        const o = parseJsonLoose(jm[0]);
+        if (o && typeof o === 'object' && !o.name && !o.tool) args = o;
       }
     }
     // 形态 C：<toolcall name="pwsh"><parameter name="command">dir</parameter></toolcall>

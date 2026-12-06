@@ -243,10 +243,10 @@ function buildToolBlock(tools) {
     + '\n- 遇到复杂任务（如多文档分析、编写大文件）请拆成多轮小步推进，先完成一步或输出阶段进展，不要在单轮里一次性硬算到底。';
 }
 
-async function chat({ content, systemRole, signal, onText, onThink, sessionKey }) {
+async function chat({ content, systemRole, signal, onText, onThink, sessionKey, freshSession = false }) {
   let sessionId = crypto.randomBytes(16).toString('hex');
   if (MODE === 'session' && sessionKey) {
-    sessionId = sessions.get(sessionKey) || sessionId;
+    sessionId = (!freshSession && sessions.get(sessionKey)) || sessionId;
     // 有上限的 LRU：Map 保留插入顺序，超了删最早那条，
     // 否则长时间运行 sessions / systemSent 只增不减。
     sessions.delete(sessionKey);
@@ -403,6 +403,7 @@ async function chatWithGate(opts) {
   let emittedAny = false;
   let thinkRetries = 0;
   let curContent = opts.content;
+  let freshSession = false;
   const wrapped = {
     ...opts,
     onText: (d, full) => { emittedAny = true; opts.onText?.(d, full); },
@@ -412,18 +413,22 @@ async function chatWithGate(opts) {
   for (let attempt = 0; ; attempt++) {
     await acquireSlot(opts.signal);
     try {
-      const res = await chat({ ...wrapped, content: curContent });
+      const res = await chat({ ...wrapped, content: curContent, freshSession });
       // 上游偶发 0 字秒断（既无正文、无思考也无 usage），在未向客户端输出任何内容前自动重试一次
       if (!res.text && !res.think && !res.usage && !emittedAny && attempt < 1) {
         log('⚠ 上游返回空流（0 字无 usage），自动重试一次');
         continue;
       }
-      // 思考过长导致平台假死未吐正文时，附带精简思考提示自动救场重试
-      if (!res.text && res.think && !res.usage && res.idleTimedOut && thinkRetries < THINK_RETRIES) {
+      // 思考过长导致平台断流或假死未吐正文时，附带思考尾部结论与精简提示自动救场重试
+      if (!res.text && res.think && !res.usage && thinkRetries < THINK_RETRIES) {
         thinkRetries++;
-        log(`⚠ 上游思考 ${res.think.length} 字后假死未出正文，附带精简思考提示自动重试（${thinkRetries}/${THINK_RETRIES}）`);
-        opts.onThink?.('\n\n[代理提示：上游思考过长未出正文，正在自动精简重试…]\n\n');
-        curContent = `${opts.content}\n\n[系统提示：上一轮因思考过长被平台中断，未输出正文。请跳过长思考（思考不超过 200 字，严禁在思考中草拟代码或大段内容），直接输出最终正文或 <toolcall> 工具调用！]`;
+        const reason = res.idleTimedOut ? '假死' : '断流';
+        log(`⚠ 上游思考 ${res.think.length} 字后${reason}未出正文，自动救场重试（${thinkRetries}/${THINK_RETRIES}）`);
+        opts.onThink?.(`\n\n[代理提示：上游思考过长${reason}未出正文，正在自动精简重试…]\n\n`);
+        const base = opts.fullContent || opts.content;
+        const tail = res.think.slice(-2500).trim();
+        curContent = `${base}\n\n[你刚才已完成的思考草稿末尾]\n${tail}\n\n[系统提示：上一轮因思考过长被平台${reason}，未输出正文。请直接基于以上草稿，思考不超过 200 字（严禁在思考中再写完整代码），立刻输出最终正文或 <toolcall> 工具调用！]`;
+        freshSession = true;
         continue;
       }
       rateLimitStreak = 0;
@@ -703,6 +708,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const result = await chatWithGate({
         content,
+        fullContent: flatten(nonSystem),
         systemRole: systemToSend,
         sessionKey,
         signal: ac.signal,
