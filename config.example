@@ -35,6 +35,17 @@ COPY_MODE=session
 # ADP_THINK_RETRIES=1
 # 单轮思考字数上限（默认 12000，超限自动刹车并带草稿重试；填 0 关闭）
 # ADP_MAX_THINK_CHARS=12000
+# 假死救场时附带的思考草稿长度（默认 2500）
+# ADP_DRAFT_CHARS=2500
+# 救场重试用尽仍无正文时，再发一轮「把结论直接写成正文」的次数（默认 0 关闭）
+# ADP_SUMMARY_RETRIES=0
+# session 模式跑满 N 轮后主动换新会话并灌压缩历史（默认 0 关闭）
+# ADP_SESSION_MAX_TURNS=0
+# 单轮正文 / 单次工具参数的建议字数（默认 6000，上限按 4/3 算即 8000）
+# ADP_CHUNK_CHARS=6000
+# 正文被截断或达到单轮上限时自动续写（默认 0 关闭）
+# ADP_AUTO_CONTINUE=0
+# ADP_MAX_CONTINUES=1
 # ADP_MAX_CONCURRENT=3
 # ADP_MIN_INTERVAL_MS=350
 # ADP_MAX_RETRIES=4
