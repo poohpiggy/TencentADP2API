@@ -44,3 +44,5 @@ COPY_MODE=session
 # ADP_MIN_INTERVAL_MS=350
 # ADP_MAX_RETRIES=4
 # ADP_RETRY_BASE_MS=2500
+# 上游请求体的访客标识，控制台「用户」列显示的就是它（默认 dsh）
+# ADP_VISITOR_BIZ_ID=dsh

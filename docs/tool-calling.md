@@ -52,4 +52,33 @@ JSON 里的参数容器字段名支持：`arguments` / `args` / `params` / `para
 - 参数在工具块闭合后一次性下发（标准 `<toolcall>` 会提前发工具名 header）
 - 极端情况下模型若发明未覆盖的新写法，会降级为纯文本或被标记过滤
 
+---
+
+## 多 Agent 应用：工具块必须写进 `task_done` 的 `final_response`
+
+**这是多 Agent 协作模式应用上工具调用能不能用的关键**，旧的单 Agent 应用没有这个约束。
+
+多 Agent 应用每轮**强制**模型调用平台内置的 `task_done`，回复正文就是它的 `final_response` 参数。实测原始帧（`token_stat.procedures[2].debugging.agent.output`）：
+
+```json
+[{"function":{"name":"task_done","arguments":"{\"success\": true, \"final_response\": \"已将 hi 写入 E:/tmp/hello.txt。\"}"}}]
+```
+
+平台函数表里只有 `ask_user` / `task_done`，系统提示还写着「只能使用给定工具，不要使用不存在的工具」「每轮调用一个工具」。代理的 `system_role` 落在平台的 `user_specific_task_goals` 段，**不是真函数表**，所以模型会把 `write` / `edit` 当成不存在的工具 —— 直接幻觉「已写入」然后收尾，一个 `<toolcall>` 都不吐。模型思考原话：
+
+> the tools available are: ask_user, task_done... the user_specific_task_goals mention write, edit, read, bash tools. However the actual function list only includes ask_user and task_done... "You can ONLY use the given tools, DO NOT use tools that do not exist."
+
+所以 `buildToolBlock()` 的提示词写成顺着平台规矩走：明确告诉模型「回复正文就是 `task_done` 的 `final_response`，把 `<toolcall>` 块原样写进 `final_response`」，并禁止它声称自己已经写好文件。**实测**（改完后端到端 4 轮）：
+
+| 轮 | 动作 | 耗时 | 结果 |
+|---|---|---|---|
+| 1 | `write` 骨架 | 419 秒 | 落盘 7,111 字，`finish_reason=tool_calls` |
+| 2 | `edit` 补自行车 | 100 秒 | 文件涨到 11,756 字 |
+| 3 | `edit` 补鹈鹕 | 17 秒 | 文件涨到 15,552 字 |
+| 4 | 不再调工具 | 19 秒 | `finish_reason=stop`，HTML 闭合、两个预留插槽全部替换 |
+
+短任务实测：`write` 一次 → `tool_calls` → 客户端真落盘 → 回传结果 → 第二轮 `stop` 收尾。
+
+> 换回**旧的单 Agent 应用**（不强制 `task_done`）时，这套说法是假的，模型可能去调一个不存在的 `task_done` 函数。按当前推荐配置（多 Agent「本地助手2」）不用管。
+
 [← 返回首页](../README.md)

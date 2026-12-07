@@ -48,6 +48,8 @@ const PROXY_KEY = ENV.PROXY_KEY || '';
 const MODEL_NAME = ENV.ADP_MODEL || 'deepseek-flash';
 const THROTTLE = Number(ENV.ADP_THROTTLE || 5);
 const MODE = (ENV.COPY_MODE || 'stateless').toLowerCase();
+// 上游请求体里的访客标识，控制台「用户」列显示的就是它
+const VISITOR_BIZ_ID = ENV.ADP_VISITOR_BIZ_ID || 'dsh';
 
 const MAX_SESSIONS = Number(ENV.ADP_MAX_SESSIONS || 500);
 const MAX_CONCURRENT = Number(ENV.ADP_MAX_CONCURRENT ?? 3);
@@ -281,7 +283,14 @@ function fmtParamType(s, depth = 0) {
   return '';
 }
 
-/** 工具清单（只在有 tools 时追加，不覆盖客户端自己的 system） */
+/**
+ * 工具清单（只在有 tools 时追加，不覆盖客户端自己的 system）
+ *
+ * 实测：多 Agent 应用每轮强制模型调用平台内置的 task_done，回复正文就是它的 final_response 参数；
+ * 平台函数表里只有 ask_user / task_done，还写着「不要使用不存在的工具」。
+ * 所以工具说明必须顺着这个规矩走 —— 让模型把 <toolcall> 块原样写进 final_response，
+ * 否则模型会把 write/edit 当成不存在的工具，直接幻觉「已写入」然后收尾。
+ */
 function buildToolBlock(tools) {
   if (!tools?.length) return '';
   const defs = tools.map((t) => {
@@ -292,10 +301,14 @@ function buildToolBlock(tools) {
     const ps = props.map((k) => `${k}${req.includes(k) ? '' : '?'}${fmtParamType(propsObj[k])}`).join('、');
     return `- ${fn.name}：${String(fn.description || '').slice(0, 80)}${ps ? `（参数：${ps}）` : ''}`;
   }).join('\n');
-  return `\n\n可用工具（本机执行，调用后客户端会真的跑，结果会回传给你）：\n${defs}\n`
-    + '\n需要调用工具时，严格用下面这一种格式，不要加别的包装、不要用代码块：\n'
+  return '\n\n【本机工具调用协议】\n'
+    + '本平台每轮都会强制你调用 task_done 工具，你写给用户的回复正文，就是 task_done 的 final_response 参数内容。\n'
+    + '你没有任何本机权限，也没有下面这些平台函数 —— 它们只能通过 final_response 里的纯文本 <toolcall> 块来调用，由客户端解析后真正执行。\n'
+    + '\n需要调用本机工具时，必须把下面这种块原样、完整写进 final_response（前面可以先写一句说明），不要加别的包装、不要用代码块：\n'
     + '<toolcall>\n{"name": "工具名", "arguments": {"参数名": "参数值"}}\n</toolcall>\n'
-    + '\n一次要调用多个工具就写多个 <toolcall> 块。普通对话直接回答，不要写 <toolcall>。'
+    + '\n一次要调用多个工具就写多个 <toolcall> 块。不需要工具时，final_response 直接写正常回答，不要出现 <toolcall>。'
+    + '\n严禁在 final_response 里声称你已经写好了文件 / 跑完了命令 —— 你做不到，只有客户端执行 <toolcall> 之后才算数。\n'
+    + `\n可用工具（本机执行，调用后客户端会真的跑，结果会回传给你）：\n${defs}\n`
     + '\n注意：当前接口仅支持纯文本，不支持直接查看图片，请勿调用读取图片类工具。'
     + `\n- 遇到复杂任务（如多文档分析、编写大文件）请拆成多轮小步推进：单次 write 内容尽量控制在 ${CHUNK_CHARS}～${CHUNK_MAX_CHARS} 字以内（更长易被平台中途截断），大文件请先 write 写入基础骨架，再分次 edit 补充细节，不要在单轮里一次性硬算到底。`;
 }
@@ -320,7 +333,7 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
     content,
     session_id: sessionId,
     bot_app_key: APPKEY,
-    visitor_biz_id: 'copy',
+    visitor_biz_id: VISITOR_BIZ_ID,
     incremental: true,
     streaming_throttle: THROTTLE,
   };

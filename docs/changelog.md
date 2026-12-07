@@ -20,6 +20,8 @@
 - **文档**：[AppKey 教程](appkey-guide.md) 整体改写为**多 Agent 协作模式**流程 —— 只挂 1 个 Agent、模型选 `DeepSeek-V4.1-Flash-1017（原厂）`（别用 Auto）、温度 `0`、最大输出长度 `128000`、深度思考开、推理强度深度、提示词留空、发布时只勾「API 调用」；配 13 张新截图
 - **文档**：[实测记录](console-config-tests.md) 改为以多 Agent 实测为主 —— 短 / 中等任务正常收尾（`stop` + usage）；长任务正文 1.4～1.6 万字、HTML 闭合（369～524 秒）；记录了 160～240 秒的空帧期（**不是假死**）、`is_final` 收尾信号（平台长任务不给 `success` token_stat）、以及分段输出在新应用上无效
 - **归档**：旧的单 Agent 方案文档（教程 / 实测记录 / 配置说明）与 7 张控制台截图移入 [`docs/archive/`](archive/)，仅作试错记录保留
+- **修复**：**多 Agent 应用上工具调用完全失效** —— 模型一个 `<toolcall>` 都不吐，直接把 HTML 当普通正文输出，或者说「当前会话不具备该权限，只能由你手动保存」。根因（实测原始帧 `token_stat.procedures[2].debugging.agent.output`）：多 Agent 应用每轮**强制**模型调用平台内置的 `task_done`，回复正文就是它的 `final_response` 参数；平台函数表里只有 `ask_user` / `task_done`，系统提示还写着「不要使用不存在的工具」，而代理的 `system_role` 落在平台的 `user_specific_task_goals` 段、不是真函数表，于是模型把 `write` / `edit` 当成不存在的工具，幻觉「已写入」后收尾。改法：`buildToolBlock()` 顺着平台规矩写 —— 明确要求模型把 `<toolcall>` 块原样写进 `final_response`，并禁止它声称自己已写好文件。**实测**（默认配置端到端）：短任务 `write` → `tool_calls` → 真落盘 → 回传 → 第二轮 `stop`；长任务 4 轮（`write` 骨架 7,111 字 / `edit` 补自行车 11,756 字 / `edit` 补鹈鹕 15,552 字 / `stop` 收尾），HTML 闭合、预留插槽全部替换。详见 [工具调用桥接与平台说明](tool-calling.md#多-agent-应用工具块必须写进-task_done-的-final_response)
+- **新增**：`ADP_VISITOR_BIZ_ID`（默认 `dsh`）—— 上游请求体的访客标识，控制台「用户」列显示的就是它；原先写死成 `copy`，所有会话在控制台里都归到同一个用户名下
 - **实测回归**：改完后用**默认配置**跑短 / 中 / 长任务 —— 短任务 `stop` + usage（5.6 秒，519 字）、中等任务 `stop` + usage（11.0 秒，1,649 字）、长任务 **14,646 字、HTML 闭合**（369.1 秒，空帧期约 155 秒，三条旧刹车一条都没触发）。`finish_reason` 修复后又跑了一轮长任务：**115,099 字思考 / 15,438 字正文、HTML 闭合 / 484.7 秒 / `stop`**，这次就是仓库里收录的成品。明细见 [实测记录](console-config-tests.md#改完后的回归实测默认配置不改任何参数)
 
 ### v1.0.3
