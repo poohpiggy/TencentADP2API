@@ -66,6 +66,11 @@ const SESSION_MAX_TURNS = Number(ENV.ADP_SESSION_MAX_TURNS ?? 0);
 // 正文被截断或达到单轮字数上限时，自动再要一轮「继续输出剩余部分」（默认关闭）
 const AUTO_CONTINUE = Number(ENV.ADP_AUTO_CONTINUE ?? 0);
 const MAX_CONTINUES = Number(ENV.ADP_MAX_CONTINUES ?? 1);
+// 主动分段：要求模型每段正文不超过 N 字、没写完就在结尾打 <未完>，代理看到标记自动续下一段（0 = 关闭）
+const SEGMENT_CHARS = Number(ENV.ADP_SEGMENT_CHARS ?? 0);
+const MAX_SEGMENTS = Number(ENV.ADP_MAX_SEGMENTS ?? 4);
+const SEG_MARK = '<未完>';
+const stripSegMark = (s) => String(s || '').split(SEG_MARK).join('');
 
 const sessions = new Map();
 const sessionTurns = new Map();
@@ -678,7 +683,10 @@ const server = http.createServer(async (req, res) => {
     if (body.response_format?.type === 'json_object' || body.response_format?.type === 'json_schema') {
       extraDirectives += '\n\n【要求】最终回复必须是合法的纯 JSON（不要加 Markdown 代码块包装或多余解释）。';
     }
-    const systemRole = (clientSystem + (useTools ? buildToolBlock(tools) : '') + extraDirectives).trim();
+    const systemRole = (clientSystem + (useTools ? buildToolBlock(tools) : '') + extraDirectives
+      + (SEGMENT_CHARS > 0
+        ? `\n\n【分段输出要求】\n- 本次内容较长，请分段输出：每段正文不超过 ${SEGMENT_CHARS} 字，写完这一段就结束本轮，不要一次写完整篇。\n- 严禁在思考里草拟完整代码或完整内容，思考只列 3～5 行提纲。\n- 如果这一段之后还有内容没写完，在正文最后单独另起一行输出 ${SEG_MARK}；全部写完则不要输出这个标记。`
+        : '')).trim();
 
     const nonSystem = msgs.filter((m) => !isSysRole(m?.role));
     let content = flatten(nonSystem);
@@ -916,6 +924,16 @@ const server = http.createServer(async (req, res) => {
         return { finalCalls, finalText: useTools ? parsed.clean : res.text };
       };
 
+      // 分段标记守卫：<未完> 是给代理看的，不能流给客户端；标记可能被拆在两个分片里，
+      // 所以末尾若是标记的前缀就先扣住，等下一个分片补全后再判断
+      let segHold = '';
+      const segPrefixLen = (buf) => {
+        for (let n = Math.min(buf.length, SEG_MARK.length - 1); n > 0; n--) {
+          if (SEG_MARK.startsWith(buf.slice(-n))) return n;
+        }
+        return 0;
+      };
+
       const callOpts = {
         content,
         fullContent: flattenCompact(nonSystem),
@@ -924,7 +942,13 @@ const server = http.createServer(async (req, res) => {
         signal: ac.signal,
         onText: (d, full) => {
           if (!stream) return;
-          pendingText += d;
+          pendingText = segHold + pendingText + d;
+          segHold = '';
+          if (SEGMENT_CHARS > 0) {
+            if (pendingText.includes(SEG_MARK)) pendingText = stripSegMark(pendingText);
+            const n = segPrefixLen(pendingText);
+            if (n) { segHold = pendingText.slice(-n); pendingText = pendingText.slice(0, -n); }
+          }
           let safe;
           while ((safe = takeSafe(pendingText))) {
             res.write(`data: ${JSON.stringify(mk({ content: safe }))}\n\n`);
@@ -989,7 +1013,7 @@ const server = http.createServer(async (req, res) => {
         ({ finalCalls, finalText } = parseResult(result));
       }
 
-      // 自动续写：正文被截断或达到单轮字数上限时，自动再要一轮「继续输出剩余部分」（默认关闭）
+      // 自动续写 / 主动分段：共用同一套「上一轮文本 + usage」累计
       let continuedFrom = '';
       let accUsage = null;
       let continueCount = 0;
@@ -998,6 +1022,36 @@ const server = http.createServer(async (req, res) => {
         completion_tokens: (a?.completion_tokens || 0) + (b?.completion_tokens || 0),
         total_tokens: (a?.total_tokens || 0) + (b?.total_tokens || 0),
       });
+
+      // 主动分段：模型按要求打了 <未完> 就自动要下一段（默认关闭，ADP_SEGMENT_CHARS）
+      let segCount = 0;
+      while (SEGMENT_CHARS > 0 && segCount < MAX_SEGMENTS && !finalCalls.length && result.text.includes(SEG_MARK)) {
+        segCount++;
+        const prev = result;
+        log(`↻ 模型标记「未完」，自动续第 ${segCount}/${MAX_SEGMENTS} 段（本段 ${prev.text.length} 字）`);
+        if (stream) res.write(`data: ${JSON.stringify(mk({ reasoning_content: `\n\n[代理提示：内容未写完，正在自动续第 ${segCount} 段…]\n\n` }))}\n\n`);
+        if (pendingText) log(`  续段前丢弃上一轮未放行的尾巴 ${pendingText.length} 字`);
+        pendingText = '';
+        segHold = '';
+        nextHoldLog = 2000;
+        const base = callOpts.fullContent || content;
+        let next;
+        try {
+          next = await chatWithGate({
+            ...callOpts,
+            content: `${base}\n\n[上一段你已输出的正文末尾]\n${stripSegMark(prev.text).slice(-DRAFT_CHARS)}\n\n[系统提示：上一段你打了 ${SEG_MARK} 标记表示还没写完。现在继续输出下一段，不要重复已输出的内容；如果这是最后一段，就不要输出 ${SEG_MARK} 标记。]`,
+            freshSession: true,
+          });
+        } catch (e) {
+          log(`⚠ 续第 ${segCount} 段失败（${e?.message || e}），保留已输出内容收尾`);
+          break;
+        }
+        continuedFrom += stripSegMark(prev.text);
+        accUsage = sumUsage(accUsage, prev.usage);
+        result = next;
+        ({ finalCalls, finalText } = parseResult(result));
+      }
+
       while (
         AUTO_CONTINUE > 0 && continueCount < MAX_CONTINUES && !finalCalls.length && result.text
         && (!result.usage || result.text.length >= CHUNK_MAX_CHARS)
@@ -1008,6 +1062,7 @@ const server = http.createServer(async (req, res) => {
         if (stream) res.write(`data: ${JSON.stringify(mk({ reasoning_content: '\n\n[代理提示：单轮输出达到上限，正在自动续写剩余部分…]\n\n' }))}\n\n`);
         if (pendingText) log(`  续写前丢弃上一轮未放行的尾巴 ${pendingText.length} 字`);
         pendingText = '';
+        segHold = '';
         nextHoldLog = 2000;
         const base = callOpts.fullContent || content;
         let next;
@@ -1080,7 +1135,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (!stream) {
-        const mergedText = continuedFrom + finalText;
+        const mergedText = continuedFrom + stripSegMark(finalText);
         return sendJson(res, 200, {
           id, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: reqModel,
           choices: [{
@@ -1106,7 +1161,7 @@ const server = http.createServer(async (req, res) => {
         let restClean = finalText.startsWith(sentText) ? finalText.slice(sentText.length) : '';
         if (!restClean) {
           const sentN = normTail(sentText);
-          const finalN = normTail(finalText);
+          const finalN = normTail(stripSegMark(finalText));
           if (finalN.length > sentN.length && finalN.startsWith(sentN)) restClean = finalN.slice(sentN.length);
         }
         if (restClean) res.write(`data: ${JSON.stringify(mk({ content: restClean }))}\n\n`);
@@ -1115,7 +1170,7 @@ const server = http.createServer(async (req, res) => {
         if (hasMark) {
           log(`⚠ 尾巴里还有标记但没解析出调用，已丢弃（${pendingText.length} 字）: ${JSON.stringify(pendingText.slice(0, 200))}`);
         } else {
-          const tail = scrubMarkup(pendingText);
+          const tail = stripSegMark(scrubMarkup(pendingText));
           if (tail) res.write(`data: ${JSON.stringify(mk({ content: tail }))}\n\n`);
         }
       }
