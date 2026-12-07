@@ -35,6 +35,13 @@ COPY_MODE=session
 # ADP_THINK_RETRIES=1
 # 单轮思考字数上限（默认 12000，超限自动刹车并带草稿重试；填 0 关闭）
 # ADP_MAX_THINK_CHARS=12000
+
+# ── 多 Agent 应用跑长任务（写大文件、长代码）时必须放开刹车，否则会被代理自己掐掉 ──
+# 实测：思考涨到 11 万字以上、空帧期 160~240 秒，整篇 HTML 拿到 15,870 字 / 524 秒
+# ADP_MAX_THINK_CHARS=0
+# ADP_THINK_HANG_MS=600000
+# ADP_THINK_DONE_MS=600000
+# ADP_IDLE_MS=300000
 # 假死救场时附带的思考草稿长度（默认 2500）
 # ADP_DRAFT_CHARS=2500
 # 救场重试用尽仍无正文时，再发一轮「把结论直接写成正文」的次数（默认 0 关闭）
@@ -47,7 +54,7 @@ COPY_MODE=session
 # ADP_AUTO_CONTINUE=0
 # ADP_MAX_CONTINUES=1
 # 主动分段：大于 0 时在 system_role 里要求模型每段正文不超过 N 字、没写完就在结尾打 <未完>，代理自动续下一段
-# 长任务双开（思考模型深度 + 生成模型轻）建议配合 ADP_MAX_THINK_CHARS=3000 一起开
+# 只在旧的单 Agent 应用上验证过；多 Agent 应用实测不需要（分段反而压短正文），保持 0
 # ADP_SEGMENT_CHARS=0
 # ADP_MAX_SEGMENTS=4
 # ADP_MAX_CONCURRENT=3
