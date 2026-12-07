@@ -28,35 +28,18 @@ COPY_MODE=session
 
 # 以下为进阶可选参数（一般保持默认即可）
 # ADP_MAX_SESSIONS=500
+# 上游多少毫秒一帧都不推就判定断流（默认 90000；空帧期上游一直在推帧，不受影响）
 # ADP_IDLE_MS=90000
-# ADP_THINK_HANG_MS=25000
-# 上游连续推送「思考已完成」空帧后仍不出正文的假死阈值（默认 8000）
-# ADP_THINK_DONE_MS=8000
-# ADP_THINK_RETRIES=1
-# 单轮思考字数上限（默认 12000，超限自动刹车并带草稿重试；填 0 关闭）
-# ADP_MAX_THINK_CHARS=12000
-
-# ── 多 Agent 应用跑长任务（写大文件、长代码）时必须放开刹车，否则会被代理自己掐掉 ──
-# 实测：思考涨到 11 万字以上、空帧期 160~240 秒，整篇 HTML 拿到 15,870 字 / 524 秒
-# ADP_MAX_THINK_CHARS=0
-# ADP_THINK_HANG_MS=600000
-# ADP_THINK_DONE_MS=600000
-# ADP_IDLE_MS=300000
-# 假死救场时附带的思考草稿长度（默认 2500）
+# 单轮总时长上限（默认 1800000 = 30 分钟），防止上游只发心跳永远不断
+# ADP_MAX_TURN_MS=1800000
+# 思考完没出正文时自动救场重试的次数（默认 0 关闭；实测长任务上重试从没成功过）
+# ADP_THINK_RETRIES=0
+# 救场重试时附带的思考草稿长度（默认 2500）
 # ADP_DRAFT_CHARS=2500
-# 救场重试用尽仍无正文时，再发一轮「把结论直接写成正文」的次数（默认 0 关闭）
-# ADP_SUMMARY_RETRIES=0
 # session 模式跑满 N 轮后主动换新会话并灌压缩历史（默认 0 关闭）
 # ADP_SESSION_MAX_TURNS=0
 # 单轮正文 / 单次工具参数的建议字数（默认 6000，上限按 4/3 算即 8000）
 # ADP_CHUNK_CHARS=6000
-# 正文被截断或达到单轮上限时自动续写（默认 0 关闭）
-# ADP_AUTO_CONTINUE=0
-# ADP_MAX_CONTINUES=1
-# 主动分段：大于 0 时在 system_role 里要求模型每段正文不超过 N 字、没写完就在结尾打 <未完>，代理自动续下一段
-# 只在旧的单 Agent 应用上验证过；多 Agent 应用实测不需要（分段反而压短正文），保持 0
-# ADP_SEGMENT_CHARS=0
-# ADP_MAX_SEGMENTS=4
 # ADP_MAX_CONCURRENT=3
 # ADP_MIN_INTERVAL_MS=350
 # ADP_MAX_RETRIES=4

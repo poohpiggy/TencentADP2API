@@ -14,19 +14,12 @@
 | `COPY_MODE` | `stateless`（`config.example` 默认 `session`） | `session` = 服务端记上下文；`stateless` = 每轮重发历史 |
 | `NODE` | `node` | `启动.cmd` 使用的 Node.js 路径（未加 PATH 时可填 `node.exe` 完整路径） |
 | `ADP_MAX_SESSIONS` | `500` | `session` 模式下最多记多少个会话，超了按 LRU 淘汰最早的 |
-| `ADP_IDLE_MS` | `90000` | 上游多少毫秒无有效正文/思考输出就判定假死并中断（**多 Agent 应用跑长任务要调到 `300000`**） |
-| `ADP_THINK_HANG_MS` | `25000` | 思考已停止但迟迟未出正文时的假死判定阈值（毫秒）（**多 Agent 应用跑长任务要调到 `600000`**） |
-| `ADP_THINK_DONE_MS` | `8000` | 上游连续推送「思考已完成」空帧后仍不出正文的假死判定阈值（毫秒）（**多 Agent 应用跑长任务要调到 `600000`**，实测空帧期可达 240 秒） |
-| `ADP_THINK_RETRIES` | `1` | 思考后假死/断流未出正文时自动附带精简提示重试的次数 |
-| `ADP_MAX_THINK_CHARS` | `12000` | 单轮思考字数上限（超限自动刹车并带草稿结论重试；设为 `0` 关闭）（**多 Agent 应用跑长任务要设 `0`**，实测思考会涨到 11 万字以上） |
-| `ADP_DRAFT_CHARS` | `2500` | 假死救场时附带的「思考草稿」长度 |
-| `ADP_SUMMARY_RETRIES` | `0` | 救场重试用尽仍是 0 正文时，再开新会话发一轮「把结论直接写成正文」的次数（`0` = 关闭） |
+| `ADP_IDLE_MS` | `90000` | 上游多少毫秒**一帧都不推**就判定断流并收尾（空帧期上游一直在推帧，不受影响） |
+| `ADP_MAX_TURN_MS` | `1800000` | 单轮总时长上限（毫秒），防止上游只发心跳永远不断 |
+| `ADP_THINK_RETRIES` | `0` | 思考完没出正文时自动附带思考草稿重试的次数（实测长任务上从没成功过，默认关闭） |
+| `ADP_DRAFT_CHARS` | `2500` | 救场重试时附带的「思考草稿」长度 |
 | `ADP_SESSION_MAX_TURNS` | `0` | `session` 模式跑满 N 轮后主动丢掉会话，下一轮自动灌压缩历史续传（`0` = 关闭） |
 | `ADP_CHUNK_CHARS` | `6000` | 单轮正文 / 单次工具参数的建议字数（工具提示与截断重试共用，上限按 4/3 算，默认即 6000～8000） |
-| `ADP_AUTO_CONTINUE` | `0` | 正文被截断或达到单轮字数上限时，自动再要一轮「继续输出剩余部分」（`0` = 关闭） |
-| `ADP_MAX_CONTINUES` | `1` | 单次请求最多自动续写几轮 |
-| `ADP_SEGMENT_CHARS` | `0` | 主动分段：大于 `0` 时在 `system_role` 里要求模型每段正文不超过 N 字、没写完就在结尾打 `<未完>`，代理自动续下一段（**只在旧的单 Agent 应用上有效**；多 Agent 应用实测不需要，分段反而压短正文） |
-| `ADP_MAX_SEGMENTS` | `4` | 单次请求最多自动续几段 |
 | `ADP_THROTTLE` | `5` | 上游分片节流（毫秒），调大更省流量、更不流畅 |
 | `ADP_MAX_CONCURRENT` | `3` | 上游同时在途请求上限（防 `460011`；`0` 表示不限制） |
 | `ADP_MIN_INTERVAL_MS` | `350` | 发往上游请求的最小启动间隔（毫秒），用于平滑突发并发 |
@@ -43,7 +36,7 @@
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | `4505004 应用密钥无效` | 密钥错 / 应用没发布 | 重新复制 128 位 AppKey；确认已发布 |
-| `上游思考 XXXX 字后被平台断流` / `0 正文` | 代理自己刹车了：多 Agent 应用跑长任务时，思考会涨到 11 万字以上、空帧期长达 160～240 秒，默认阈值会提前判死 | 在 `config.txt` 里放开刹车：`ADP_MAX_THINK_CHARS=0`、`ADP_THINK_HANG_MS=600000`、`ADP_THINK_DONE_MS=600000`、`ADP_IDLE_MS=300000`；**不要**开 `ADP_SEGMENT_CHARS`。详见 [实测记录](console-config-tests.md#长任务必须放开的代理参数) |
+| `上游思考 XXXX 字后被平台断流` / `0 正文` | 平台在思考结束后把流掐了（无 usage）；也可能是单轮上下文过大 | 发「继续」或精简上下文重试；想自动救场可开 `ADP_THINK_RETRIES=1`（实测长任务上没成功过） |
 | `460011 超出并发数限制` / `429` | 突发请求触发上游限流 | 代理已内置并发控制与重试；仍触发可调大 `ADP_MIN_INTERVAL_MS` 或降低 `ADP_MAX_CONCURRENT` |
 | 回复里出现 `< \|\|DSML \|\|` 等标记 | 模型发明了新写法 | 提 issue 并附上原文 |
 | “工具没有返回结果”、反复重试 | 工具结果没回传 | 更新到最新版本 |
@@ -62,7 +55,7 @@ resp text=… think=… calls=1 clean=0字 usage=1234 system=sent
 
 ## 兼容性与已知限制
 
-- **适用范围**：推荐用**多 Agent 协作模式**的应用（只挂 1 个 Agent、`DeepSeek-V4.1-Flash-1017（原厂）`、深度思考开、推理强度深度，见 [AppKey 教程](appkey-guide.md)）。短 / 中等任务开箱即用；长任务能出完整正文（实测 15,870 字、HTML 闭合），但要在 `config.txt` 里放开代理刹车（`ADP_MAX_THINK_CHARS=0`、`ADP_THINK_HANG_MS=600000`、`ADP_THINK_DONE_MS=600000`、`ADP_IDLE_MS=300000`），并且要能忍受 160～240 秒的空帧期和 5～9 分钟的总耗时。平台单轮输出还受控制台「最大输出长度」约束 —— 实测设为 `8000` 时约 1.6 万字即被截断，`128000` 没有这条线。叠加 50 轮上下文记忆与文本级工具桥接，**适合日常辅助与中小型任务，不适合大型多文件工程项目**（大项目建议使用原生 function calling 网关）。
+- **适用范围**：推荐用**多 Agent 协作模式**的应用（只挂 1 个 Agent、`DeepSeek-V4.1-Flash-1017（原厂）`、深度思考开、推理强度深度，见 [AppKey 教程](appkey-guide.md)）。短 / 中等任务开箱即用；长任务也能出完整正文（实测 15,870 字、HTML 闭合），但要能忍受 160～240 秒的空帧期和 5～9 分钟的总耗时。v1.0.4 起代理默认不再对长思考和空帧期动手，**不需要额外配置**。平台单轮输出还受控制台「最大输出长度」约束 —— 实测设为 `8000` 时约 1.6 万字即被截断，`128000` 没有这条线。叠加 50 轮上下文记忆与文本级工具桥接，**适合日常辅助与中小型任务，不适合大型多文件工程项目**（大项目建议使用原生 function calling 网关）。
 - **已知误报**：长任务正常结束时平台不给 `success` token_stat，代理会把 `finish_reason` 报成 `length`，但内容其实是完整的（实测 15,870 字、HTML 闭合）。修正方案待验证，见 [实测记录](console-config-tests.md#is_final-与-finish_reason实测--待修)。
 - **客户端适配**：以 **[DSH](https://github.com/deepseek-ai/deepseek-harness)** 为主，内部含针对 DSH 的元信息剥离（`<ctx>`、`<system-reminder>`、`Time sampled while…`）与首句会话识别；其他客户端（Cherry Studio / ChatBox / Codex CLI / Cline 等）未系统验证。
 - **接口版本**：当前基于 `/v1/qbot/chat/sse`（官方标注 **2026-12-31 下线**），新版 `/adp/v2/chat` 迁移规划中。
@@ -79,12 +72,17 @@ resp text=… think=… calls=1 clean=0字 usage=1234 system=sent
 
 ### v1.0.4
 
+**破坏性改动：删掉了为旧单 Agent 应用设计的全部「刹车」**（多 Agent 应用跑长任务时它们必然误杀）
+
+- **删除**：思考字数上限 `ADP_MAX_THINK_CHARS`、思考后假死判定 `ADP_THINK_HANG_MS`、空帧快判 `ADP_THINK_DONE_MS`。实测多 Agent 应用跑长任务时思考涨到 117,583 字、空帧期长达 160～240 秒，这三条必然把流掐掉
+- **改进**：空闲超时改为「**上游推任何一帧都算活动**」（含内容为空的 thought 帧），并新增单轮总时长上限 `ADP_MAX_TURN_MS`（默认 30 分钟）。空帧期自然熬过去，真断流（一帧都不来）仍按 `ADP_IDLE_MS=90000` 收尾
+- **删除**：分段输出（`ADP_SEGMENT_CHARS` / `ADP_MAX_SEGMENTS`）、总结轮（`ADP_SUMMARY_RETRIES`）、自动续写（`ADP_AUTO_CONTINUE` / `ADP_MAX_CONTINUES`）。实测分段在多 Agent 应用上会把正文压短、续段还会撞上限报错
+- **默认值**：`ADP_THINK_RETRIES` 由 `1` 改为 `0` —— 救场重试在真实长任务上从没成功过，只会白烧一整轮（长任务一轮 5～9 分钟）
 - **文档**：[AppKey 教程](appkey-guide.md) 整体改写为**多 Agent 协作模式**流程 —— 只挂 1 个 Agent、模型选 `DeepSeek-V4.1-Flash-1017（原厂）`（别用 Auto）、温度 `0`、最大输出长度 `128000`、深度思考开、推理强度深度、提示词留空、发布时只勾「API 调用」；配 13 张新截图
-- **文档**：[实测记录](console-config-tests.md) 改为以多 Agent 实测为主 —— 短 / 中等任务正常收尾（`stop` + usage）；长任务 15,870 字、HTML 闭合（524.4 秒），但必须放开代理刹车（`ADP_MAX_THINK_CHARS=0`、`ADP_THINK_HANG_MS=600000`、`ADP_THINK_DONE_MS=600000`、`ADP_IDLE_MS=300000`）；记录了 160～240 秒的空帧期（**不是假死**）、`is_final` 收尾信号（平台长任务不给 `success` token_stat）、以及分段输出在新应用上无效
-- **文档**：`config.example` 新增「长任务放开刹车」注释块；`ADP_SEGMENT_CHARS` 注明只在旧单 Agent 应用上验证过
+- **文档**：[实测记录](console-config-tests.md) 改为以多 Agent 实测为主 —— 短 / 中等任务正常收尾（`stop` + usage）；长任务 15,870 字、HTML 闭合（524.4 秒）；记录了 160～240 秒的空帧期（**不是假死**）、`is_final` 收尾信号（平台长任务不给 `success` token_stat）、以及分段输出在新应用上无效
 - **归档**：旧的单 Agent 方案文档（教程 / 实测记录 / 配置说明）与 7 张控制台截图移入 [`docs/archive/`](archive/)，仅作试错记录保留
+- **实测回归**：改完后用**默认配置**跑短 / 中 / 长任务 —— 短任务 `stop` + usage（5.6 秒，519 字）、中等任务 `stop` + usage（11.0 秒，1,649 字）、长任务 **14,646 字、HTML 闭合**（369.1 秒，空帧期约 155 秒，三条旧刹车一条都没触发）。明细见 [实测记录](console-config-tests.md#改完后的回归实测默认配置不改任何参数)
 - **已知问题**：长任务正常结束时 `finish_reason` 会被报成 `length`（误报），修正方案待验证
-- 本版**无代码改动**
 
 ### v1.0.3
 

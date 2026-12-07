@@ -6,7 +6,7 @@
  *
  *   - system 提示词透传（system_role）
  *   - 工具调用文本解析与 Schema 类型纠正（见 parsers.mjs）
- *   - 并发门禁 + 平滑发车 + 460011 退避重试 + 思考假死自动恢复
+ *   - 并发门禁 + 平滑发车 + 460011 退避重试
  *   - 上下文模式（COPY_MODE）：session（服务端记忆）/ stateless（全量历史）
  *
  * 自动读取同目录 config.txt / config.ini / config.cfg / .env（系统环境变量优先）
@@ -57,20 +57,10 @@ const RETRY_BASE_MS = Number(ENV.ADP_RETRY_BASE_MS ?? 2500);
 // 单轮正文/单次工具参数的建议字数下限（上限按 4/3 算，默认即 6000～8000）
 const CHUNK_CHARS = Number(ENV.ADP_CHUNK_CHARS ?? 6000);
 const CHUNK_MAX_CHARS = Math.round(CHUNK_CHARS * 4 / 3);
-// 假死救场时带上的「思考草稿」长度
+// 救场重试时带上的「思考草稿」长度
 const DRAFT_CHARS = Number(ENV.ADP_DRAFT_CHARS ?? 2500);
-// 救场重试用尽后，再发一轮「把结论直接写成正文」的总结轮（默认关闭）
-const SUMMARY_RETRIES = Number(ENV.ADP_SUMMARY_RETRIES ?? 0);
 // session 模式跑满 N 轮后主动丢掉会话，下一轮自动灌压缩历史续传（0 = 关闭）
 const SESSION_MAX_TURNS = Number(ENV.ADP_SESSION_MAX_TURNS ?? 0);
-// 正文被截断或达到单轮字数上限时，自动再要一轮「继续输出剩余部分」（默认关闭）
-const AUTO_CONTINUE = Number(ENV.ADP_AUTO_CONTINUE ?? 0);
-const MAX_CONTINUES = Number(ENV.ADP_MAX_CONTINUES ?? 1);
-// 主动分段：要求模型每段正文不超过 N 字、没写完就在结尾打 <未完>，代理看到标记自动续下一段（0 = 关闭）
-const SEGMENT_CHARS = Number(ENV.ADP_SEGMENT_CHARS ?? 0);
-const MAX_SEGMENTS = Number(ENV.ADP_MAX_SEGMENTS ?? 4);
-const SEG_MARK = '<未完>';
-const stripSegMark = (s) => String(s || '').split(SEG_MARK).join('');
 
 const sessions = new Map();
 const sessionTurns = new Map();
@@ -361,35 +351,33 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
   let usage = null;
   let echoed = false;
 
-  // 上游偶尔会"假死"：不再吐有效正文/思考，但不断连（甚至继续发心跳空帧）。
-  // 只在收到真实 reply/thought 时刷新 lastActivityAt，避免心跳空帧把空闲超时骗过去；
-  // 思考已结束但迟迟不吐正文时，用更短的 THINK_HANG_MS 及时止损，不必干等 90 秒。
+  // 上游推任何一帧都算活动（含内容为空的 thought 帧）：实测思考结束后会有 160～240 秒的空帧期，
+  // 期间上游一直在推帧但没有有效内容，按「有效内容」判死会把长任务掐掉。
+  // 真断流（一帧都不来）仍按 IDLE_MS 收尾；整轮总时长另设上限，防止上游只发心跳永远不断。
   const IDLE_MS = Number(ENV.ADP_IDLE_MS || 90000);
-  const THINK_HANG_MS = Number(ENV.ADP_THINK_HANG_MS || 25000);
-  // 上游假死前会反复推「思考已完成」的空帧（status=success 且 debugging 为空）。
-  // 连续看到 2 帧就把等待上限缩到 THINK_DONE_MS，不必再干等 THINK_HANG_MS。
-  const THINK_DONE_MS = Number(ENV.ADP_THINK_DONE_MS || 8000);
-  const MAX_THINK_CHARS = Number(ENV.ADP_MAX_THINK_CHARS ?? 12000);
+  const MAX_TURN_MS = Number(ENV.ADP_MAX_TURN_MS || 1800000);
+  const startedAt = Date.now();
   let lastActivityAt = Date.now();
-  let thinkDoneHits = 0;
-  let thinkDone = false;
   const reader = r.body.getReader();
-  const activeIdleMs = () => {
-    if (thinkDone && !text) return THINK_DONE_MS;
-    return think && !text ? Math.min(IDLE_MS, THINK_HANG_MS) : IDLE_MS;
+  const nextLimit = () => {
+    const now = Date.now();
+    const idleLeft = IDLE_MS - (now - lastActivityAt);
+    const turnLeft = MAX_TURN_MS - (now - startedAt);
+    return idleLeft <= turnLeft
+      ? { left: idleLeft, code: 'IDLE', limit: IDLE_MS }
+      : { left: turnLeft, code: 'TURN_MAX', limit: MAX_TURN_MS };
   };
-  const makeIdleErr = (limit) => {
-    const err = new Error('upstream idle timeout');
-    err.code = 'IDLE';
+  const makeTimeoutErr = ({ code, limit }) => {
+    const err = new Error('upstream timeout');
+    err.code = code;
     err.limit = limit;
     return err;
   };
   const readChunk = () => {
-    const limit = activeIdleMs();
-    const remain = limit - (Date.now() - lastActivityAt);
-    if (remain <= 0) return Promise.reject(makeIdleErr(limit));
+    const { left } = nextLimit();
+    if (left <= 0) return Promise.reject(makeTimeoutErr(nextLimit()));
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(makeIdleErr(limit)), remain);
+      const timer = setTimeout(() => reject(makeTimeoutErr(nextLimit())), left);
       reader.read().then(
         (v) => { clearTimeout(timer); resolve(v); },
         (e) => { clearTimeout(timer); reject(e); }
@@ -401,6 +389,7 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
     for (const { event, data } of frames) {
       let j;
       try { j = JSON.parse(data); } catch { continue; }
+      lastActivityAt = Date.now();
 
       if (event === 'error') {
         const errCode = j?.error?.code ?? j?.payload?.code ?? '';
@@ -417,7 +406,6 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
         const c = j?.payload?.content;
         if (typeof c !== 'string' || !c) continue;
         if (!echoed) { echoed = true; if (c === content) continue; }
-        lastActivityAt = Date.now();
         rateLimitStreak = 0;
         text += c;
         onText?.(c, text);
@@ -429,26 +417,10 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
         const c = Array.isArray(procs) && procs.length
           ? procs.map((p) => p?.debugging?.content || '').join('')
           : (j?.payload?.content ?? j?.payload?.text ?? '');
-        if (typeof c !== 'string' || !c) {
-          // 空帧 + status=success = 上游宣告「思考已完成」却不出正文；
-          // 只看一帧可能是正常收尾后正文还在路上，连续 2 帧才按假死前兆处理
-          const p0 = Array.isArray(procs) && procs[0] ? procs[0] : null;
-          if (p0?.status === 'success' && !thinkDone && ++thinkDoneHits >= 2) {
-            thinkDone = true;
-            lastActivityAt = Date.now();
-            log(`⚠ 上游连续推送「${p0.title || '思考已完成'}」空帧，${THINK_DONE_MS}ms 内无正文将按假死收尾`);
-          }
-          continue;
-        }
-        lastActivityAt = Date.now();
+        if (typeof c !== 'string' || !c) continue;
         rateLimitStreak = 0;
         think += c;
         onThink?.(c);
-        if (MAX_THINK_CHARS > 0 && !text && think.length >= MAX_THINK_CHARS) {
-          const err = new Error('max think chars reached');
-          err.code = 'THINK_CAP';
-          throw err;
-        }
         continue;
       }
 
@@ -466,8 +438,7 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
     }
   };
 
-  let idleTimedOut = false;
-  let thinkCapped = false;
+  let timedOut = false;
   const onAbort = () => { reader.cancel().catch(() => {}); };
   signal?.addEventListener('abort', onAbort, { once: true });
   try {
@@ -480,8 +451,6 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
       const { value, done } = await readChunk();
       if (done) break;
       handleFrames(split(dec.decode(value, { stream: true })));
-      const limit = activeIdleMs();
-      if (Date.now() - lastActivityAt >= limit) throw makeIdleErr(limit);
     }
     // 冲掉解码器与 SSE 缓冲区里最后一帧（防尾部缺少 \n\n 时丢 usage/正文）
     handleFrames(split(dec.decode(), true));
@@ -491,14 +460,11 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
       err.name = 'AbortError';
       throw err;
     }
-    if (e && (e.code === 'IDLE' || e.code === 'THINK_CAP')) {
-      if (e.code === 'THINK_CAP') {
-        thinkCapped = true;
-        log(`⚠ 思考达到上限 ${MAX_THINK_CHARS} 字，主动刹车收尾（思考 ${think.length} 字）`);
-      } else {
-        idleTimedOut = true;
-        log(`⚠ 上游 ${e.limit || IDLE_MS}ms 无有效内容输出，按超时收尾（正文 ${text.length} 字 / 思考 ${think.length} 字）`);
-      }
+    if (e && (e.code === 'IDLE' || e.code === 'TURN_MAX')) {
+      timedOut = true;
+      log(e.code === 'TURN_MAX'
+        ? `⚠ 上游单轮总时长超过 ${MAX_TURN_MS}ms，按超时收尾（正文 ${text.length} 字 / 思考 ${think.length} 字）`
+        : `⚠ 上游 ${IDLE_MS}ms 一帧都没推，按超时收尾（正文 ${text.length} 字 / 思考 ${think.length} 字）`);
       try { await reader.cancel(); } catch { /* ignore */ }
     } else {
       throw e;
@@ -507,15 +473,15 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
     signal?.removeEventListener('abort', onAbort);
   }
 
-  return { text, think, usage, idleTimedOut, thinkCapped };
+  return { text, think, usage, timedOut };
 }
 
 /** 带全局门禁与首字前 460011 自动退避重试的 chat 包装 */
 async function chatWithGate(opts) {
-  const THINK_RETRIES = Number(ENV.ADP_THINK_RETRIES ?? 1);
+  // 默认关闭：实测救场重试在真实长任务上从没成功过，只会白烧一整轮（长任务一轮 5～9 分钟）
+  const THINK_RETRIES = Number(ENV.ADP_THINK_RETRIES ?? 0);
   let emittedAny = false;
   let thinkRetries = 0;
-  let summaryRetries = 0;
   let curContent = opts.content;
   // 调用方（空 DSML / 截断重试）要新会话时直接带上：上游会话里已经留着失败的那一轮，
   // 再灌一遍全量历史只会让上下文翻倍
@@ -529,34 +495,21 @@ async function chatWithGate(opts) {
   for (let attempt = 0; ; attempt++) {
     await acquireSlot(opts.signal);
     try {
-      // 救场重试同样保留思考上限：实测关掉上限后第二轮思考会一路烧到 3 万多字再假死，
-      // 白等两分多钟还是 0 正文；留着上限能在 1.2 万字就止损
       const res = await chat({ ...wrapped, content: curContent, freshSession });
       // 上游偶发 0 字秒断（既无正文、无思考也无 usage），在未向客户端输出任何内容前自动重试一次
       if (!res.text && !res.think && !res.usage && !emittedAny && attempt < 1) {
         log('⚠ 上游返回空流（0 字无 usage），自动重试一次');
         continue;
       }
-      // 思考过长导致平台断流或假死未吐正文时，附带思考尾部结论与精简提示自动救场重试
+      // 思考完没出正文（超时或被平台断流）时，附带思考尾部结论自动救场重试（默认关闭）
       if (!res.text && res.think && !res.usage && thinkRetries < THINK_RETRIES) {
         thinkRetries++;
-        const reason = res.thinkCapped ? '超长主动刹车' : (res.idleTimedOut ? '假死' : '断流');
+        const reason = res.timedOut ? '超时' : '断流';
         log(`⚠ 上游思考 ${res.think.length} 字后${reason}未出正文，自动救场重试（${thinkRetries}/${THINK_RETRIES}）`);
-        opts.onThink?.(`\n\n[代理提示：上游思考过长${reason}未出正文，正在自动精简重试…]\n\n`);
+        opts.onThink?.(`\n\n[代理提示：上游思考后${reason}未出正文，正在自动精简重试…]\n\n`);
         const base = opts.fullContent || opts.content;
         const tail = res.think.slice(-DRAFT_CHARS).trim();
         curContent = `${base}\n\n[你刚才已完成的思考草稿末尾]\n${tail}\n\n[系统提示：上一轮因思考过长被平台${reason}，未输出正文。请直接基于以上草稿，思考不超过 200 字（严禁在思考中再写完整代码），立刻输出最终正文或 <toolcall> 工具调用！]`;
-        freshSession = true;
-        continue;
-      }
-      // 救场重试用尽仍是 0 正文：换新会话把思考草稿直接逼成正文（默认关闭，ADP_SUMMARY_RETRIES）
-      if (!res.text && res.think && !res.usage && summaryRetries < SUMMARY_RETRIES) {
-        summaryRetries++;
-        log(`⚠ 救场重试后仍无正文，转入总结轮（${summaryRetries}/${SUMMARY_RETRIES}）`);
-        opts.onThink?.('\n\n[代理提示：上游仍未输出正文，正在新会话里把结论直接写成正文…]\n\n');
-        const base = opts.fullContent || opts.content;
-        const tail = res.think.slice(-DRAFT_CHARS).trim();
-        curContent = `${base}\n\n[上一轮你的思考草稿（节选）]\n${tail}\n\n[系统提示：上一轮你只在思考里写了内容，没有输出任何正文。现在禁止再思考，立刻把最终结果作为正文输出；内容较长时先输出完整可运行的基础骨架，其余部分留到后续轮次补充。]`;
         freshSession = true;
         continue;
       }
@@ -683,10 +636,7 @@ const server = http.createServer(async (req, res) => {
     if (body.response_format?.type === 'json_object' || body.response_format?.type === 'json_schema') {
       extraDirectives += '\n\n【要求】最终回复必须是合法的纯 JSON（不要加 Markdown 代码块包装或多余解释）。';
     }
-    const systemRole = (clientSystem + (useTools ? buildToolBlock(tools) : '') + extraDirectives
-      + (SEGMENT_CHARS > 0
-        ? `\n\n【分段输出要求】\n- 本次内容较长，请分段输出：每段正文不超过 ${SEGMENT_CHARS} 字，写完这一段就结束本轮，不要一次写完整篇。\n- 严禁在思考里草拟完整代码或完整内容，思考只列 3～5 行提纲。\n- 如果这一段之后还有内容没写完，在正文最后单独另起一行输出 ${SEG_MARK}；全部写完则不要输出这个标记。`
-        : '')).trim();
+    const systemRole = (clientSystem + (useTools ? buildToolBlock(tools) : '') + extraDirectives).trim();
 
     const nonSystem = msgs.filter((m) => !isSysRole(m?.role));
     let content = flatten(nonSystem);
@@ -924,16 +874,6 @@ const server = http.createServer(async (req, res) => {
         return { finalCalls, finalText: useTools ? parsed.clean : res.text };
       };
 
-      // 分段标记守卫：<未完> 是给代理看的，不能流给客户端；标记可能被拆在两个分片里，
-      // 所以末尾若是标记的前缀就先扣住，等下一个分片补全后再判断
-      let segHold = '';
-      const segPrefixLen = (buf) => {
-        for (let n = Math.min(buf.length, SEG_MARK.length - 1); n > 0; n--) {
-          if (SEG_MARK.startsWith(buf.slice(-n))) return n;
-        }
-        return 0;
-      };
-
       const callOpts = {
         content,
         fullContent: flattenCompact(nonSystem),
@@ -942,13 +882,7 @@ const server = http.createServer(async (req, res) => {
         signal: ac.signal,
         onText: (d, full) => {
           if (!stream) return;
-          pendingText = segHold + pendingText + d;
-          segHold = '';
-          if (SEGMENT_CHARS > 0) {
-            if (pendingText.includes(SEG_MARK)) pendingText = stripSegMark(pendingText);
-            const n = segPrefixLen(pendingText);
-            if (n) { segHold = pendingText.slice(-n); pendingText = pendingText.slice(0, -n); }
-          }
+          pendingText += d;
           let safe;
           while ((safe = takeSafe(pendingText))) {
             res.write(`data: ${JSON.stringify(mk({ content: safe }))}\n\n`);
@@ -1013,78 +947,7 @@ const server = http.createServer(async (req, res) => {
         ({ finalCalls, finalText } = parseResult(result));
       }
 
-      // 自动续写 / 主动分段：共用同一套「上一轮文本 + usage」累计
-      let continuedFrom = '';
-      let accUsage = null;
-      let continueCount = 0;
-      const sumUsage = (a, b) => ({
-        prompt_tokens: (a?.prompt_tokens || 0) + (b?.prompt_tokens || 0),
-        completion_tokens: (a?.completion_tokens || 0) + (b?.completion_tokens || 0),
-        total_tokens: (a?.total_tokens || 0) + (b?.total_tokens || 0),
-      });
-
-      // 主动分段：模型按要求打了 <未完> 就自动要下一段（默认关闭，ADP_SEGMENT_CHARS）
-      let segCount = 0;
-      while (SEGMENT_CHARS > 0 && segCount < MAX_SEGMENTS && !finalCalls.length && result.text.includes(SEG_MARK)) {
-        segCount++;
-        const prev = result;
-        log(`↻ 模型标记「未完」，自动续第 ${segCount}/${MAX_SEGMENTS} 段（本段 ${prev.text.length} 字）`);
-        if (stream) res.write(`data: ${JSON.stringify(mk({ reasoning_content: `\n\n[代理提示：内容未写完，正在自动续第 ${segCount} 段…]\n\n` }))}\n\n`);
-        if (pendingText) log(`  续段前丢弃上一轮未放行的尾巴 ${pendingText.length} 字`);
-        pendingText = '';
-        segHold = '';
-        nextHoldLog = 2000;
-        const base = callOpts.fullContent || content;
-        let next;
-        try {
-          next = await chatWithGate({
-            ...callOpts,
-            content: `${base}\n\n[上一段你已输出的正文末尾]\n${stripSegMark(prev.text).slice(-DRAFT_CHARS)}\n\n[系统提示：上一段你打了 ${SEG_MARK} 标记表示还没写完。现在继续输出下一段，不要重复已输出的内容；如果这是最后一段，就不要输出 ${SEG_MARK} 标记。]`,
-            freshSession: true,
-          });
-        } catch (e) {
-          log(`⚠ 续第 ${segCount} 段失败（${e?.message || e}），保留已输出内容收尾`);
-          break;
-        }
-        continuedFrom += stripSegMark(prev.text);
-        accUsage = sumUsage(accUsage, prev.usage);
-        result = next;
-        ({ finalCalls, finalText } = parseResult(result));
-      }
-
-      while (
-        AUTO_CONTINUE > 0 && continueCount < MAX_CONTINUES && !finalCalls.length && result.text
-        && (!result.usage || result.text.length >= CHUNK_MAX_CHARS)
-      ) {
-        continueCount++;
-        const prev = result;
-        log(`⚠ 正文 ${prev.text.length} 字${prev.usage ? '达到单轮上限' : '被上游截断'}，自动续写（${continueCount}/${MAX_CONTINUES}）`);
-        if (stream) res.write(`data: ${JSON.stringify(mk({ reasoning_content: '\n\n[代理提示：单轮输出达到上限，正在自动续写剩余部分…]\n\n' }))}\n\n`);
-        if (pendingText) log(`  续写前丢弃上一轮未放行的尾巴 ${pendingText.length} 字`);
-        pendingText = '';
-        segHold = '';
-        nextHoldLog = 2000;
-        const base = callOpts.fullContent || content;
-        let next;
-        try {
-          next = await chatWithGate({
-            ...callOpts,
-            content: `${base}\n\n[上一轮你已输出的正文末尾]\n${prev.text.slice(-DRAFT_CHARS)}\n\n[系统提示：上一轮输出${prev.usage ? '达到单轮字数上限' : '被平台截断'}。现在不要重复已输出的内容，直接从断点继续输出剩余部分；如果内容已经写完，就直接结束本轮。]`,
-            freshSession: true,
-          });
-        } catch (e) {
-          log(`⚠ 自动续写第 ${continueCount} 轮失败（${e?.message || e}），保留已输出内容收尾`);
-          break;
-        }
-        continuedFrom += prev.text;
-        accUsage = sumUsage(accUsage, prev.usage);
-        result = next;
-        ({ finalCalls, finalText } = parseResult(result));
-      }
-
-      const usage = result.usage
-        ? sumUsage(accUsage, result.usage)
-        : (accUsage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 });
+      const usage = result.usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
       // 上游没给 success token_stat 就说明这一轮没正常收尾（多半被截断），
       // 按 finish_reason=length 上报，客户端才能区分「答完了」和「被掐了」
       const truncated = !result.usage;
@@ -1098,7 +961,7 @@ const server = http.createServer(async (req, res) => {
         log(`🔍 解析为空，原文 ${result.text.length} 字: ${JSON.stringify(result.text.slice(0, 500))}`);
       }
 
-      log(`resp text=${continuedFrom.length + result.text.length}字 think=${result.think.length}字 calls=${finalCalls.length} clean=${finalText.length}字 usage=${usage.total_tokens} system=${systemToSend ? 'sent' : 'skip'}${continueCount ? ` 续写=${continueCount}轮` : ''}`);
+      log(`resp text=${result.text.length}字 think=${result.think.length}字 calls=${finalCalls.length} clean=${finalText.length}字 usage=${usage.total_tokens} system=${systemToSend ? 'sent' : 'skip'}`);
 
       // session 模式跑满 N 轮就主动丢掉会话，下一轮自动灌压缩历史续传（默认关闭）
       if (MODE === 'session' && sessionKey && SESSION_MAX_TURNS > 0) {
@@ -1112,18 +975,16 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      // 上游思考耗时过长被平台掐断，或单次工具调用输出过长中途被截断（无 token_stat / usage=0）时，
+      // 单次工具调用输出过长中途被截断（无 token_stat / usage=0）时，
       // 不能悄悄发空 stop 或残缺工具调用，直接按上游断流报错以便客户端重试或提示用户。
       const truncatedToolCall = isTruncatedCall(result, finalCalls);
       if ((!result.text && !finalCalls.length && !result.usage) || truncatedToolCall) {
         const msg = truncatedToolCall
           ? `上游在工具调用输出到 ${result.text.length} 字时被平台截断（未闭合，无 usage），建议让模型先写骨架再分次 edit 补充`
           : result.think
-            ? (result.thinkCapped
-              ? '代理主动刹车：思考达到 ADP_MAX_THINK_CHARS 上限仍未出正文（控制台若开着「生成模型」的深度思考，长任务会一直这样；关掉它即可稳定出正文）'
-              : result.idleTimedOut
-                ? `上游思考 ${result.think.length} 字后假死（连续推送「思考已完成」空帧却不出正文），控制台关闭「生成模型」的深度思考可避免`
-                : `上游思考 ${result.think.length} 字后被平台断流，未输出正文（可能是单轮上下文过大或推理耗时超平台上限，可发「继续」或精简上下文重试）`)
+            ? (result.timedOut
+              ? `上游思考 ${result.think.length} 字后超时仍未出正文（无 usage），可发「继续」或精简上下文重试`
+              : `上游思考 ${result.think.length} 字后被平台断流，未输出正文（可能是单轮上下文过大或推理耗时超平台上限，可发「继续」或精简上下文重试）`)
             : '上游连接异常中断，未返回任何内容';
         log(`⚠ ${msg}`);
         if (stream) {
@@ -1135,7 +996,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (!stream) {
-        const mergedText = continuedFrom + stripSegMark(finalText);
+        const mergedText = finalText;
         return sendJson(res, 200, {
           id, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: reqModel,
           choices: [{
@@ -1161,7 +1022,7 @@ const server = http.createServer(async (req, res) => {
         let restClean = finalText.startsWith(sentText) ? finalText.slice(sentText.length) : '';
         if (!restClean) {
           const sentN = normTail(sentText);
-          const finalN = normTail(stripSegMark(finalText));
+          const finalN = normTail(finalText);
           if (finalN.length > sentN.length && finalN.startsWith(sentN)) restClean = finalN.slice(sentN.length);
         }
         if (restClean) res.write(`data: ${JSON.stringify(mk({ content: restClean }))}\n\n`);
@@ -1170,7 +1031,7 @@ const server = http.createServer(async (req, res) => {
         if (hasMark) {
           log(`⚠ 尾巴里还有标记但没解析出调用，已丢弃（${pendingText.length} 字）: ${JSON.stringify(pendingText.slice(0, 200))}`);
         } else {
-          const tail = stripSegMark(scrubMarkup(pendingText));
+          const tail = scrubMarkup(pendingText);
           if (tail) res.write(`data: ${JSON.stringify(mk({ content: tail }))}\n\n`);
         }
       }
