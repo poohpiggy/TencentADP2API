@@ -55,13 +55,14 @@ resp text=… think=… calls=1 clean=0字 usage=1234 system=sent
 
 ## 兼容性与已知限制
 
-- **适用范围**：推荐用**多 Agent 协作模式**的应用（只挂 1 个 Agent、`DeepSeek-V4.1-Flash-1017（原厂）`、深度思考开、推理强度深度，见 [AppKey 教程](appkey-guide.md)）。短 / 中等任务开箱即用；长任务也能出完整正文（实测 15,870 字、HTML 闭合），但要能忍受 160～240 秒的空帧期和 5～9 分钟的总耗时。v1.0.4 起代理默认不再对长思考和空帧期动手，**不需要额外配置**。平台单轮输出还受控制台「最大输出长度」约束 —— 实测设为 `8000` 时约 1.6 万字即被截断，`128000` 没有这条线。叠加 50 轮上下文记忆与文本级工具桥接，**适合日常辅助与中小型任务，不适合大型多文件工程项目**（大项目建议使用原生 function calling 网关）。
+- **适用范围**：推荐用**多 Agent 协作模式**的应用（只挂 1 个 Agent、`DeepSeek-V4.1-Flash-1017（原厂）`、深度思考开、推理强度深度，见 [AppKey 教程](appkey-guide.md)）。短 / 中等任务开箱即用；长任务也能出完整正文（实测 15,438 字、HTML 闭合），但要能忍受 160～240 秒的空帧期和 5～9 分钟的总耗时。v1.0.4 起代理默认不再对长思考和空帧期动手，**不需要额外配置**。平台单轮输出还受控制台「最大输出长度」约束 —— 实测设为 `8000` 时约 1.6 万字即被截断，`128000` 没有这条线。叠加 50 轮上下文记忆与文本级工具桥接，**适合日常辅助与中小型任务，不适合大型多文件工程项目**（大项目建议使用原生 function calling 网关）。
 - **截断判定**：长任务正常结束时平台不给 `success` token_stat，但**最后一条 `reply` 帧一定带 `is_final:true`**（可能是空 content 的收尾帧）；被平台真截断时流直接断，没有收尾帧。代理据此判定「没有 token_stat **且** 没有 `is_final` 收尾帧」才报 `finish_reason=length`。注意第一条 `reply` 是用户消息回显、自带 `is_final:true`，必须排除。实测对照见 [实测记录](console-config-tests.md#is_final-与-finish_reason实测已修)。
 - **客户端适配**：以 **[DSH](https://github.com/deepseek-ai/deepseek-harness)** 为主，内部含针对 DSH 的元信息剥离（`<ctx>`、`<system-reminder>`、`Time sampled while…`）与首句会话识别；其他客户端（Cherry Studio / ChatBox / Codex CLI / Cline 等）未系统验证。
 - **接口版本**：当前基于 `/v1/qbot/chat/sse`（官方标注 **2026-12-31 下线**），新版 `/adp/v2/chat` 迁移规划中。
 - **采样参数 / 模型选择**：温度、`max_tokens` 与底层模型由平台应用配置决定，请求里的字段会被忽略。
 - **多模态**：当前仅支持纯文本，不支持直接传本地图片给上游。
 - **缓存命中率**：平台不返回，客户端显示 0% 属正常现象。
+- **已知问题**：无。唯一没验证到的是「新应用被平台真截断时的收尾形态」—— 试过 500 页教程、1500 遍重复、2 万个整数读法、哥德巴赫证明，模型要么正常写完、要么直接拒绝，一次真截断都没逼出来。所以 `is_final` 判定在真截断一侧只有旧应用的 1 次样本，见 [实测记录](console-config-tests.md#is_final-与-finish_reason实测已修)。
 - **控制台配置怎么调**：深度思考开在哪一行、输出上限设多少会直接决定会不会断流，各组合的实测数据见 [控制台模型配置实测记录](console-config-tests.md)。
 
 ---
@@ -78,13 +79,12 @@ resp text=… think=… calls=1 clean=0字 usage=1234 system=sent
 - **改进**：空闲超时改为「**上游推任何一帧都算活动**」（含内容为空的 thought 帧），并新增单轮总时长上限 `ADP_MAX_TURN_MS`（默认 30 分钟）。空帧期自然熬过去，真断流（一帧都不来）仍按 `ADP_IDLE_MS=90000` 收尾
 - **删除**：分段输出（`ADP_SEGMENT_CHARS` / `ADP_MAX_SEGMENTS`）、总结轮（`ADP_SUMMARY_RETRIES`）、自动续写（`ADP_AUTO_CONTINUE` / `ADP_MAX_CONTINUES`）。实测分段在多 Agent 应用上会把正文压短、续段还会撞上限报错
 - **默认值**：`ADP_THINK_RETRIES` 由 `1` 改为 `0` —— 救场重试在真实长任务上从没成功过，只会白烧一整轮（长任务一轮 5～9 分钟）
-- **修复**：`finish_reason=length` 误报 —— 原先「没有 `success` token_stat 就判截断」在长任务上必然误报（平台长任务本来就不给 token_stat）。改为「没有 token_stat **且** 没有 `is_final` 收尾帧」才报 `length`；同时跳过自带 `is_final:true` 的用户消息回显帧，并让空 content 的收尾帧也参与判定。**实测**：正常收尾的长任务（15,870 / 67,578 字、HTML 闭合）改报 `stop`；真截断（7,235 字、HTML 未闭合、最后一条 reply `is_final:false`）仍报 `length`。终端 `resp` 日志新增 `is_final=` 字段便于排查
+- **修复**：`finish_reason=length` 误报 —— 原先「没有 `success` token_stat 就判截断」在长任务上必然误报（平台长任务本来就不给 token_stat）。改为「没有 token_stat **且** 没有 `is_final` 收尾帧」才报 `length`；同时跳过自带 `is_final:true` 的用户消息回显帧，并让空 content 的收尾帧也参与判定。**实测**：正常收尾的长任务（15,438 / 67,578 字、HTML 闭合）改报 `stop`；真截断（7,235 字、HTML 未闭合、最后一条 reply `is_final:false`）仍报 `length`。终端 `resp` 日志新增 `is_final=` 字段便于排查
 - **删除**：工具提示里的思考刹车（「平台对单次请求有思考时长限制…严禁在思考中草拟完整代码…思考只列 3～5 行简短提纲」）与救场重试提示里的「思考不超过 200 字」。实测多 Agent 应用思考能涨到 11.7 万字，这两句话和实测结论正好相反
 - **文档**：[AppKey 教程](appkey-guide.md) 整体改写为**多 Agent 协作模式**流程 —— 只挂 1 个 Agent、模型选 `DeepSeek-V4.1-Flash-1017（原厂）`（别用 Auto）、温度 `0`、最大输出长度 `128000`、深度思考开、推理强度深度、提示词留空、发布时只勾「API 调用」；配 13 张新截图
-- **文档**：[实测记录](console-config-tests.md) 改为以多 Agent 实测为主 —— 短 / 中等任务正常收尾（`stop` + usage）；长任务 15,870 字、HTML 闭合（524.4 秒）；记录了 160～240 秒的空帧期（**不是假死**）、`is_final` 收尾信号（平台长任务不给 `success` token_stat）、以及分段输出在新应用上无效
+- **文档**：[实测记录](console-config-tests.md) 改为以多 Agent 实测为主 —— 短 / 中等任务正常收尾（`stop` + usage）；长任务正文 1.4～1.6 万字、HTML 闭合（369～524 秒）；记录了 160～240 秒的空帧期（**不是假死**）、`is_final` 收尾信号（平台长任务不给 `success` token_stat）、以及分段输出在新应用上无效
 - **归档**：旧的单 Agent 方案文档（教程 / 实测记录 / 配置说明）与 7 张控制台截图移入 [`docs/archive/`](archive/)，仅作试错记录保留
-- **实测回归**：改完后用**默认配置**跑短 / 中 / 长任务 —— 短任务 `stop` + usage（5.6 秒，519 字）、中等任务 `stop` + usage（11.0 秒，1,649 字）、长任务 **14,646 字、HTML 闭合**（369.1 秒，空帧期约 155 秒，三条旧刹车一条都没触发）。明细见 [实测记录](console-config-tests.md#改完后的回归实测默认配置不改任何参数)
-- **已知问题**：无（`finish_reason` 误报已修）。新应用上没能逼出真截断，`is_final` 判定在真截断一侧只有旧应用的 1 次样本，见 [实测记录](console-config-tests.md#is_final-与-finish_reason实测已修)
+- **实测回归**：改完后用**默认配置**跑短 / 中 / 长任务 —— 短任务 `stop` + usage（5.6 秒，519 字）、中等任务 `stop` + usage（11.0 秒，1,649 字）、长任务 **14,646 字、HTML 闭合**（369.1 秒，空帧期约 155 秒，三条旧刹车一条都没触发）。`finish_reason` 修复后又跑了一轮长任务：**115,099 字思考 / 15,438 字正文、HTML 闭合 / 484.7 秒 / `stop`**，这次就是仓库里收录的成品。明细见 [实测记录](console-config-tests.md#改完后的回归实测默认配置不改任何参数)
 
 ### v1.0.3
 
