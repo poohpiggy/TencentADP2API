@@ -18,11 +18,7 @@
 | **并发限流保护** | 内置在途并发控制、平滑发车间隔与 `460011` 全局冷却重试，突发并发不雪崩 |
 | 上下文续传 | 支持服务端会话记忆（`session`）与无状态全量历史（`stateless`） |
 
-### 实测效果（鹈鹕骑自行车 SVG 基准）
-
-通过本代理 + DSH 调用 `DeepSeek-V4.1-Flash-1017（原厂）` 直接完成的完整 SVG（含多轮工具调用、XML 校验与文件交付），无降智、无截断：
-
-![Pelican Riding a Bicycle](docs/img/pelican-bicycle.svg)
+### 实测效果（鹈鹕骑自行车 SVG 动画 HTML）
 
 **完整可运行的成品**（单文件 HTML，下载后双击即可打开，车轮转动 + 腿蹬踏动画）：[docs/examples/pelican-bicycle.html](docs/examples/pelican-bicycle.html)
 
