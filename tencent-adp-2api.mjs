@@ -16,7 +16,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import {
-  extractCalls, filterUsableCalls, stripDegenerateShells, isInsideInlineCode,
+  extractCalls, filterUsableCalls, stripDegenerateShells, isInsideInlineCode, matchBrace,
 } from './parsers.mjs';
 
 // 自动读取同目录配置文件（按优先级取第一个存在的；不覆盖已有的系统环境变量）
@@ -878,10 +878,17 @@ const server = http.createServer(async (req, res) => {
       const re = /<tool[\s_-]?call\b[^>]*>\s*\{\s*"name"\s*:\s*"([^"]+)"/gi;
       let m;
       let idx = 0;
+      let activeEnd = -1;
       while ((m = re.exec(fullText))) {
+        if (m.index < activeEnd) continue;                      // 处于前一个未闭合/已配平的 <toolcall>{...} 内部
         if (isInsideInlineCode(fullText, m.index)) continue;   // 行内代码里只是举例，不提前发 header
         const name = m[1];
         if (!allowedToolNames.has(name)) continue;
+        const braceStart = m.index + m[0].indexOf('{');
+        if (braceStart >= 0) {
+          const end = matchBrace(fullText, braceStart);
+          activeEnd = end > 0 ? end : fullText.length;
+        }
         if (!earlyEmitted[idx]) {
           const callId = 'call_' + crypto.randomBytes(8).toString('hex');
           earlyEmitted[idx] = { id: callId, name, sentPrefix: '', firstKey: '' };

@@ -65,6 +65,41 @@ function inlineCodeSpans(text) {
   return spans;
 }
 
+/** 把文本按单反引号行内代码区间切分（三反引号围栏不算） */
+function splitByInlineCode(text) {
+  const src = String(text || '');
+  const spans = inlineCodeSpans(src);
+  if (!spans.length) return [{ inline: false, text: src, start: 0 }];
+  const segs = [];
+  let cursor = 0;
+  for (const [s, e] of spans) {
+    if (s > cursor) segs.push({ inline: false, text: src.slice(cursor, s), start: cursor });
+    segs.push({ inline: true, text: src.slice(s, e), start: s });
+    cursor = e;
+  }
+  if (cursor < src.length) segs.push({ inline: false, text: src.slice(cursor), start: cursor });
+  return segs;
+}
+
+/** 只对单反引号行内代码之外的文本做变换，行内代码原样保留 */
+function mapOutsideInlineCode(text, fn) {
+  return splitByInlineCode(text).map((seg) => (seg.inline ? seg.text : fn(seg.text))).join('');
+}
+
+/** 把单反引号行内代码替换成等长空格，保持下标与原文一致，用于搜索标记边界 */
+function maskInlineCode(text) {
+  const src = String(text || '');
+  const spans = inlineCodeSpans(src);
+  if (!spans.length) return src;
+  let out = '';
+  let cursor = 0;
+  for (const [s, e] of spans) {
+    out += src.slice(cursor, s) + ' '.repeat(e - s);
+    cursor = e;
+  }
+  return out + src.slice(cursor);
+}
+
 /** 模型在行内代码里引用协议（`<toolcall>{"name":...}</toolcall>`）时只是举例，不该被执行 */
 function isInsideInlineCode(text, pos) {
   if (typeof pos !== 'number' || pos < 0) return false;
@@ -94,19 +129,24 @@ function filterUsableCalls(calls, tools) {
     // 再洗一遍每个参数，防止标记混进命令里被执行
     const props = def.parameters?.properties || {};
     // 兼容 DSML 等格式把完整参数包在 <parameter name="arguments">{...}</parameter> 里
+    let unwrappedJson = false;
     for (const wk of ['arguments', 'args', 'params', 'parameters', 'input']) {
       if (wk in args && !(wk in props)) {
         const inner = typeof args[wk] === 'string' ? parseJsonLoose(args[wk]) : args[wk];
         if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
           delete args[wk];
           args = { ...inner, ...args };
+          unwrappedJson = true;
           break;
         }
       }
     }
+    const skipSanitize = !!(c._trustedJson || unwrappedJson);
     const cleaned = {};
     for (const [k, v] of Object.entries(args)) {
-      let val = typeof v === 'string' ? sanitizeArg(v) : v;
+      // 合法 JSON 界定出来的字段（如 write 的正文、edit 的代码片段）允许含 <toolcall>/DSML 示例，不能一刀截断；
+      // 仅对正则切分出来、可能粘连外层标记的非 JSON 参数执行 sanitizeArg。
+      let val = (typeof v === 'string' && !skipSanitize) ? sanitizeArg(v) : v;
       const t = props[k]?.type;
 
       // 按 schema 纠正类型：模型经常把数字写成字符串（timeoutMs: "30000"），
@@ -154,7 +194,8 @@ function filterUsableCalls(calls, tools) {
       return String(v).trim() !== '';
     });
     if (!ok) continue;
-    out.push({ ...c, function: { ...c.function, arguments: JSON.stringify(cleaned) } });
+    const { _trustedJson, _pos, _span, ...publicCall } = c;
+    out.push({ ...publicCall, function: { ...c.function, arguments: JSON.stringify(cleaned) } });
   }
   return out;
 }
@@ -247,14 +288,55 @@ function parseJsonLoose(raw) {
 
 function extractToolcallXml(text, allowed) {
   const calls = [];
-  let clean = text;
-  const re = /<tool[\s_-]?call\b([^>]*)>([\s\S]*?)(?=<\/tool[\s_-]?call>|<tool[\s_-]?call\b|$)/gi;
+  const rmSpans = [];
+  const codeSpans = inlineCodeSpans(text);
+  const inInline = (pos) => codeSpans.some(([s, e]) => pos >= s && pos < e);
+  const openRe = /<tool[\s_-]?call\b([^>]*)>/gi;
   let m;
-  while ((m = re.exec(text))) {
+  while ((m = openRe.exec(text))) {
+    const openStart = m.index;
+    if (inInline(openStart)) continue;
     const attrs = m[1] || '';
-    const bodyRaw = m[2] || '';
+    const tagEnd = openRe.lastIndex;
+
+    let bodyRaw = '';
+    let blockEnd = -1;
+    let wsEnd = tagEnd;
+    while (wsEnd < text.length && /\s/.test(text[wsEnd])) wsEnd++;
+    if (text[wsEnd] === '{') {
+      // 优先按 JSON 花括号配平找外层结束边界，避免参数字符串里内嵌 <toolcall> / </toolcall> 时被提前截断
+      const braceEnd = matchBrace(text, wsEnd);
+      if (braceEnd > 0) {
+        const tail = text.slice(braceEnd);
+        const closeMatch = /^\s*<\/tool[\s_-]?call\b[^>]*>/i.exec(tail);
+        if (closeMatch) {
+          bodyRaw = text.slice(wsEnd, braceEnd);
+          blockEnd = braceEnd + closeMatch[0].length;
+        } else if (/^\s*(?:<tool[\s_-]?call\b|$)/i.test(tail)) {
+          bodyRaw = text.slice(wsEnd, braceEnd);
+          blockEnd = braceEnd;
+        }
+      }
+    }
+    if (blockEnd < 0) {
+      const boundRe = /<\/tool[\s_-]?call\b[^>]*>|<tool[\s_-]?call\b/gi;
+      boundRe.lastIndex = tagEnd;
+      let bm;
+      let bodyEnd = text.length;
+      blockEnd = text.length;
+      while ((bm = boundRe.exec(text))) {
+        if (inInline(bm.index)) continue;
+        bodyEnd = bm.index;
+        blockEnd = bm[0].startsWith('</') ? boundRe.lastIndex : bm.index;
+        break;
+      }
+      bodyRaw = text.slice(tagEnd, bodyEnd);
+    }
+    openRe.lastIndex = blockEnd;
+
     let name = /name\s*=\s*"([^"]+)"/i.exec(attrs)?.[1];
     let args = {};
+    let trustedJson = false;
 
     if (!name) {
       // 形态 A：<toolcall><toolname>pwsh</toolname><arguments>{...}</arguments></toolcall>
@@ -264,7 +346,7 @@ function extractToolcallXml(text, allowed) {
         const ag = /<arguments>\s*([\s\S]*?)\s*<\/arguments>/i.exec(bodyRaw);
         if (ag) {
           const parsed = parseJsonLoose(ag[1]) || parseJsonLoose(ag[1].match(/\{[\s\S]*\}/)?.[0]);
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) { args = parsed; trustedJson = true; }
         }
       }
     }
@@ -279,7 +361,7 @@ function extractToolcallXml(text, allowed) {
         const ag = /<arguments>\s*([\s\S]*?)\s*<\/arguments>/i.exec(bodyRaw);
         if (ag) {
           const parsed = parseJsonLoose(ag[1]) || parseJsonLoose(ag[1].match(/\{[\s\S]*\}/)?.[0]);
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) { args = parsed; trustedJson = true; }
         }
       }
     }
@@ -298,13 +380,14 @@ function extractToolcallXml(text, allowed) {
           }
           if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
             args = rawArgs;
+            trustedJson = true;
           } else {
             const flat = {};
             for (const [k, v] of Object.entries(o)) {
               if (k === 'name' || k === 'tool') continue;
               flat[k] = v;
             }
-            if (Object.keys(flat).length) args = flat;
+            if (Object.keys(flat).length) { args = flat; trustedJson = true; }
           }
         }
       }
@@ -316,7 +399,7 @@ function extractToolcallXml(text, allowed) {
       const jm = bodyRaw.match(/\{[\s\S]*\}/);
       if (jm) {
         const o = parseJsonLoose(jm[0]);
-        if (o && typeof o === 'object' && !o.name && !o.tool) args = o;
+        if (o && typeof o === 'object' && !o.name && !o.tool) { args = o; trustedJson = true; }
       }
     }
     // 形态 C：<toolcall name="pwsh"><parameter name="command">dir</parameter></toolcall>
@@ -334,19 +417,28 @@ function extractToolcallXml(text, allowed) {
       id: 'call_' + crypto.randomBytes(8).toString('hex'),
       type: 'function',
       function: { name, arguments: JSON.stringify(args) },
-      _pos: m.index,
+      _pos: openStart,
+      _trustedJson: trustedJson,
     });
-    clean = clean.replace(m[0], '');
+    rmSpans.push([openStart, blockEnd]);
   }
-  clean = clean.replace(/<\/?tool[\s_-]?call\b[^>]*>/gi, '').replace(/\n{3,}/g, '\n\n').trim();
+  let clean = text;
+  for (let i = rmSpans.length - 1; i >= 0; i--) {
+    clean = clean.slice(0, rmSpans[i][0]) + clean.slice(rmSpans[i][1]);
+  }
+  clean = mapOutsideInlineCode(clean, (seg) => seg.replace(/<\/?tool[\s_-]?call\b[^>]*>/gi, ''))
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
   return { calls, clean };
 }
 
 function extractPseudoCalls(text, allowed) {
   const calls = [];
+  const codeSpans = inlineCodeSpans(text);
   const re = /([A-Za-z_][A-Za-z0-9_]*)\(([^()]*)\)/g;
   let m;
   while ((m = re.exec(text))) {
+    if (codeSpans.some(([s, e]) => m.index >= s && m.index < e)) continue;
     const name = m[1];
     if (!allowed.has(name)) continue;
     const args = {};
@@ -422,9 +514,11 @@ function enclosingShell(text, innerStart, innerEnd, toolName, names) {
 function extractBareJsonArgs(text, tools) {
   const defs = (tools || []).map((t) => t.function || t).filter((f) => f?.name);
   const names = new Set(defs.map((f) => f.name));
+  const codeSpans = inlineCodeSpans(text);
   const out = [];
   for (let i = 0; i < text.length; i++) {
     if (text[i] !== '{') continue;
+    if (codeSpans.some(([s, e]) => i >= s && i < e)) continue;
     let depth = 0, inStr = false, esc = false, j = i;
     for (; j < text.length; j++) {
       const c = text[j];
@@ -459,6 +553,7 @@ function extractBareJsonArgs(text, tools) {
         function: { name: f.name, arguments: JSON.stringify(obj) },
         _span: [spanStart, spanEnd],
         _pos: spanStart,
+        _trustedJson: true,
       });
       i = spanEnd - 1;
       break;
@@ -516,17 +611,19 @@ function isDegenerateShell(obj, byName) {
   return !Object.keys(inner).some((k) => k in props);
 }
 
-/** 把退化空壳从正文里剥掉，返回 { text, count } */
+/** 把退化空壳从正文里剥掉（跳过单反引号行内代码），返回 { text, count } */
 function stripDegenerateShells(text, tools) {
   const src = String(text || '');
   const byName = new Map((tools || []).map((t) => t.function || t).filter((f) => f?.name).map((f) => [f.name, f]));
   if (!byName.size) return { text: src, count: 0 };
 
+  const codeSpans = inlineCodeSpans(src);
   let out = '';
   let count = 0;
   let cursor = 0;
   for (const [s, e] of findJsonSpans(src)) {
     if (s < cursor) continue;
+    if (codeSpans.some(([cs, ce]) => s >= cs && s < ce)) continue;
     let obj;
     try { obj = JSON.parse(src.slice(s, e)); } catch { continue; }
     if (!isDegenerateShell(obj, byName)) continue;
@@ -555,11 +652,10 @@ function extractCallsRaw(text, tools) {
   {
     const pseudo = extractPseudoCalls(text, allowed);
     if (pseudo.length) {
-      const idx = text.search(/<\/?\s*tool\s*call\s*>/i);
-      let rest = text.replace(/<\/?\s*tool\s*call\s*>/gi, '');
-      const cut = rest.search(/<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML|<\/?\s*tool[\s_-]?call|invoke\s+name\s*=|parameter\s+name\s*=/i);
+      let rest = mapOutsideInlineCode(text, (seg) => seg.replace(/<\/?\s*tool\s*call\s*>/gi, ''));
+      const cut = maskInlineCode(rest).search(/<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML|<\/?\s*tool[\s_-]?call|invoke\s+name\s*=|parameter\s+name\s*=/i);
       if (cut >= 0) rest = rest.slice(0, cut);
-      return { calls: pseudo, clean: scrubMarkup(rest).trim() };
+      return { calls: pseudo, clean: mapOutsideInlineCode(rest, scrubMarkup).trim() };
     }
   }
 
@@ -574,17 +670,21 @@ function extractCallsRaw(text, tools) {
         if (span) rest = rest.slice(0, span[0]) + rest.slice(span[1]);
         delete bare[k]._span;
       }
-      rest = rest.replace(/<\/?\s*arguments\s*>/gi, '');
-      return { calls: bare, clean: scrubMarkup(rest).trim() };
+      rest = mapOutsideInlineCode(rest, (seg) => scrubMarkup(seg.replace(/<\/?\s*arguments\s*>/gi, ''))).trim();
+      return { calls: bare, clean: rest };
     }
   }
 
   // 2) DSML（尖括号后可能有空格）
+  const codeSpans = inlineCodeSpans(text);
+  const inInline = (pos) => codeSpans.some(([s, e]) => pos >= s && pos < e);
   const MARK = /<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML\s*(?:[|｜]\s*){1,2}[^>]*>/gi;
   const invokeRe = /invoke\s+name\s*=\s*"([^"]+)"/gi;
   const marks = [];
   let m;
-  while ((m = invokeRe.exec(text))) marks.push({ name: m[1].trim(), start: m.index, end: invokeRe.lastIndex });
+  while ((m = invokeRe.exec(text))) {
+    if (!inInline(m.index)) marks.push({ name: m[1].trim(), start: m.index, end: invokeRe.lastIndex });
+  }
 
   for (let i = 0; i < marks.length; i++) {
     if (!allowed.has(marks[i].name)) continue;
@@ -637,6 +737,7 @@ function extractCallsRaw(text, tools) {
       const TAG = /<([^<>]{1,40})>/g;
       let m;
       while ((m = TAG.exec(text))) {
+        if (inInline(m.index)) continue;
         for (const w of (m[1] || '').split(/[^A-Za-z0-9_-]+/)) {
           const n = resolveName(w);
           if (n) return n;
@@ -673,10 +774,11 @@ function extractCallsRaw(text, tools) {
       if (!name || !rest) continue;
 
       let args;
-      try { args = JSON.parse(rest); } catch { args = { command: rest }; }
-      if (!args || typeof args !== 'object' || Array.isArray(args)) args = { command: rest };
+      let trustedJson = false;
+      try { args = JSON.parse(rest); trustedJson = !!(args && typeof args === 'object' && !Array.isArray(args)); } catch { args = { command: rest }; }
+      if (!args || typeof args !== 'object' || Array.isArray(args)) { args = { command: rest }; trustedJson = false; }
 
-      calls.push({ id: 'call_' + crypto.randomBytes(8).toString('hex'), type: 'function', function: { name, arguments: JSON.stringify(args) }, _pos: index });
+      calls.push({ id: 'call_' + crypto.randomBytes(8).toString('hex'), type: 'function', function: { name, arguments: JSON.stringify(args) }, _pos: index, _trustedJson: trustedJson });
       acc = acc.replace(raw, '');   // 围栏本身也要从正文里删掉，否则会既执行又显示代码块
     }
 
@@ -685,6 +787,7 @@ function extractCallsRaw(text, tools) {
       const TAG = /<tool>\s*([\s\S]*?)\s*<\/tool>/gi;
       let t;
       while ((t = TAG.exec(text))) {
+        if (inInline(t.index)) continue;
         const inner = (t[1] || '').trim();
         const kv = /^([A-Za-z_][A-Za-z0-9_-]*)\s*[:：]\s*([\s\S]*)$/.exec(inner);
         if (!kv) continue;
@@ -702,24 +805,25 @@ function extractCallsRaw(text, tools) {
     }
 
     if (calls.length) {
-      acc = acc.replace(/<\/?tool[\s_-]?call\b[^>]*>/gi, '')
-               .replace(/<\/?tool>\s*<\/tool>/gi, '')
-               .replace(/<\/?system>[\s\S]*?<\/system>/gi, '')
-               .trim();
+      acc = mapOutsideInlineCode(acc, (seg) =>
+        seg.replace(/<\/?tool[\s_-]?call\b[^>]*>/gi, '')
+          .replace(/<\/?tool>\s*<\/tool>/gi, '')
+          .replace(/<\/?system>[\s\S]*?<\/system>/gi, '')
+      ).trim();
       return { calls, clean: acc };
     }
   }
 
   // 裁切点：不只有 DSML 外壳，模型有时只输出 invoke/parameter 裸标签，
-  // 那些也必须从正文里切掉，否则整段会糊到聊天里。
+  // 那些也必须从正文里切掉，否则整段会糊到聊天里；但单反引号行内代码里的引用不算。
   const CUT_RE = /<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML|<\/?tool[\s_-]?call|invoke\s+name\s*=|parameter\s+name\s*=|<\/?\s*parameter|<\/?\s*invoke/i;
   let clean = text;
-  const first = text.search(CUT_RE);
+  const first = maskInlineCode(text).search(CUT_RE);
   if (first >= 0) {
     clean = text.slice(0, first).trim();
   }
-  clean = clean.replace(MARK, '').replace(/<\/?tool[\s_-]?call\b[^>]*>/gi, '').trim();
-  return { calls, clean: scrubMarkup(clean) };
+  clean = mapOutsideInlineCode(clean, (seg) => scrubMarkup(seg.replace(MARK, '').replace(/<\/?tool[\s_-]?call\b[^>]*>/gi, ''))).trim();
+  return { calls, clean };
 }
 
 function extractCalls(text, tools) {
@@ -743,4 +847,5 @@ export {
   extractCalls,
   stripDegenerateShells,
   isInsideInlineCode,
+  matchBrace,
 };
