@@ -25,7 +25,7 @@ AppKey 只有在应用**发布之后**才生效。没发布的话调用会返回
 
 | 字段 | 填什么 |
 |---|---|
-| 名称 | **会进系统提示词**，模型会拿它当自己的身份来自称 —— 别当显示标签随便起，详见下方说明 |
+| 名称 | **会进系统提示词**，模型会拿它当自己的身份来自称 —— 推荐填 **「通用助手」**，别当显示标签随便起，详见下方说明 |
 | 简介 | **写中性的**，比如「通用问答助手」。别写“可执行命令”之类 |
 | 模式 | **多 Agent 协作模式** |
 
@@ -41,7 +41,9 @@ AppKey 只有在应用**发布之后**才生效。没发布的话调用会返回
 > - 多 Agent 应用里 Agent 名还会出现在上游帧的 `target_agent_name` 字段上，以后挂第二个 Agent 时参与调度，所以别起太像指令的词。
 > - 改名后要**重新发布**才生效，改完先发一句话验证下应用还是已发布状态。
 >
-> 「本地助手」可以用：实测它每轮都能把「我叫本地助手」和「我没有本机权限」这对矛盾正确解开（思考原话：*I can only call tools by emitting `<toolcall>` blocks in final_response… So I can actually work by emitting toolcall blocks and getting results back*）。代价是每轮多花几十个思考 token，不影响正确性；想彻底消掉这点摩擦可以用「通用助手」。
+> **推荐填「通用助手」**：没有任何权限暗示、也不自称专业身份，不会跟工具协议里「你没有任何本机权限」打架。
+>
+> 「本地助手」也实测能用：它每轮都能把「我叫本地助手」和「我没有本机权限」这对矛盾正确解开（思考原话：*I can only call tools by emitting `<toolcall>` blocks in final_response… So I can actually work by emitting toolcall blocks and getting results back*）。代价是每轮多花几十个思考 token、不影响正确性，所以只算「可用」，不是推荐值。
 >
 > 截图里的「鲸鱼」只是随手起的占位名，不是推荐值。
 

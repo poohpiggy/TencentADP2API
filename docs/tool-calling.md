@@ -79,7 +79,7 @@ JSON 里的参数容器字段名支持：`arguments` / `args` / `params` / `para
 
 短任务实测：`write` 一次 → `tool_calls` → 客户端真落盘 → 回传结果 → 第二轮 `stop` 收尾。
 
-> 换回**旧的单 Agent 应用**（不强制 `task_done`）时，这套说法是假的，模型可能去调一个不存在的 `task_done` 函数。按当前推荐配置（多 Agent「本地助手2」）不用管。
+> 换回**旧的单 Agent 应用**（不强制 `task_done`）时，这套说法是假的，模型可能去调一个不存在的 `task_done` 函数。按当前推荐配置（多 Agent 应用，Agent 名建议「通用助手」）不用管。
 
 ## 分轮 write/edit 提示已删除（2026-12-07）
 
