@@ -297,8 +297,6 @@ function buildToolBlock(tools) {
     + '<toolcall>\n{"name": "工具名", "arguments": {"参数名": "参数值"}}\n</toolcall>\n'
     + '\n一次要调用多个工具就写多个 <toolcall> 块。普通对话直接回答，不要写 <toolcall>。'
     + '\n注意：当前接口仅支持纯文本，不支持直接查看图片，请勿调用读取图片类工具。'
-    + '\n注意：平台对单次请求有思考时长限制，单轮思考过长会直接断流失败：'
-    + '\n- 严禁在思考（thinking）中草拟完整代码、SVG、HTML、坐标细节或长文本；思考只列 3～5 行简短提纲（控制在几百字内），具体内容直接在正文或 <toolcall> 参数里边写边输出。'
     + `\n- 遇到复杂任务（如多文档分析、编写大文件）请拆成多轮小步推进：单次 write 内容尽量控制在 ${CHUNK_CHARS}～${CHUNK_MAX_CHARS} 字以内（更长易被平台中途截断），大文件请先 write 写入基础骨架，再分次 edit 补充细节，不要在单轮里一次性硬算到底。`;
 }
 
@@ -350,6 +348,7 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
   let think = '';
   let usage = null;
   let echoed = false;
+  let sawFinal = false;
 
   // 上游推任何一帧都算活动（含内容为空的 thought 帧）：实测思考结束后会有 160～240 秒的空帧期，
   // 期间上游一直在推帧但没有有效内容，按「有效内容」判死会把长任务掐掉。
@@ -404,11 +403,17 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
 
       if (event === 'reply') {
         const c = j?.payload?.content;
-        if (typeof c !== 'string' || !c) continue;
-        if (!echoed) { echoed = true; if (c === content) continue; }
-        rateLimitStreak = 0;
-        text += c;
-        onText?.(c, text);
+        const isFinal = j?.payload?.is_final === true;
+        if (typeof c === 'string' && c) {
+          // 第一条 reply 帧是用户消息回显，它自带 is_final=true，不能当收尾信号
+          if (!echoed) { echoed = true; if (c === content) continue; }
+          rateLimitStreak = 0;
+          text += c;
+          onText?.(c, text);
+        } else if (!echoed) {
+          continue;
+        }
+        if (isFinal) sawFinal = true;
         continue;
       }
 
@@ -473,7 +478,7 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
     signal?.removeEventListener('abort', onAbort);
   }
 
-  return { text, think, usage, timedOut };
+  return { text, think, usage, timedOut, sawFinal };
 }
 
 /** 带全局门禁与首字前 460011 自动退避重试的 chat 包装 */
@@ -509,7 +514,7 @@ async function chatWithGate(opts) {
         opts.onThink?.(`\n\n[代理提示：上游思考后${reason}未出正文，正在自动精简重试…]\n\n`);
         const base = opts.fullContent || opts.content;
         const tail = res.think.slice(-DRAFT_CHARS).trim();
-        curContent = `${base}\n\n[你刚才已完成的思考草稿末尾]\n${tail}\n\n[系统提示：上一轮因思考过长被平台${reason}，未输出正文。请直接基于以上草稿，思考不超过 200 字（严禁在思考中再写完整代码），立刻输出最终正文或 <toolcall> 工具调用！]`;
+        curContent = `${base}\n\n[你刚才已完成的思考草稿末尾]\n${tail}\n\n[系统提示：上一轮因思考过长被平台${reason}，未输出正文。请直接基于以上草稿，立刻输出最终正文或 <toolcall> 工具调用！]`;
         freshSession = true;
         continue;
       }
@@ -948,12 +953,13 @@ const server = http.createServer(async (req, res) => {
       }
 
       const usage = result.usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
-      // 上游没给 success token_stat 就说明这一轮没正常收尾（多半被截断），
-      // 按 finish_reason=length 上报，客户端才能区分「答完了」和「被掐了」
-      const truncated = !result.usage;
+      // 实测：正常收尾时上游最后一条 reply 帧一定带 is_final=true（可能是 content 为空的收尾帧）；
+      // 被平台截断时流直接断掉，最后一条 reply 的 is_final=false 且没有收尾帧。
+      // 所以「没有 success token_stat」本身不能判定截断，要看有没有 is_final 收尾帧。
+      const truncated = !result.usage && !result.sawFinal;
       const finishReason = finalCalls.length ? 'tool_calls' : (truncated ? 'length' : 'stop');
       if (truncated && result.text) {
-        log(`⚠ 上游未返回 token_stat，正文 ${result.text.length} 字可能被截断，按 finish_reason=length 上报`);
+        log(`⚠ 上游未返回 token_stat，也没有 is_final 收尾帧，正文 ${result.text.length} 字可能被截断，按 finish_reason=length 上报`);
       }
 
       // 调试：解析出空结果但上游确有内容时，把原文打出来（ADP_DEBUG=1 才启用）
@@ -961,7 +967,7 @@ const server = http.createServer(async (req, res) => {
         log(`🔍 解析为空，原文 ${result.text.length} 字: ${JSON.stringify(result.text.slice(0, 500))}`);
       }
 
-      log(`resp text=${result.text.length}字 think=${result.think.length}字 calls=${finalCalls.length} clean=${finalText.length}字 usage=${usage.total_tokens} system=${systemToSend ? 'sent' : 'skip'}`);
+      log(`resp text=${result.text.length}字 think=${result.think.length}字 calls=${finalCalls.length} clean=${finalText.length}字 usage=${usage.total_tokens} is_final=${result.sawFinal} system=${systemToSend ? 'sent' : 'skip'}`);
 
       // session 模式跑满 N 轮就主动丢掉会话，下一轮自动灌压缩历史续传（默认关闭）
       if (MODE === 'session' && sessionKey && SESSION_MAX_TURNS > 0) {
