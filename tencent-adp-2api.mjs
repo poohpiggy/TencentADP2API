@@ -300,7 +300,7 @@ function buildToolBlock(tools) {
     + `\n- 遇到复杂任务（如多文档分析、编写大文件）请拆成多轮小步推进：单次 write 内容尽量控制在 ${CHUNK_CHARS}～${CHUNK_MAX_CHARS} 字以内（更长易被平台中途截断），大文件请先 write 写入基础骨架，再分次 edit 补充细节，不要在单轮里一次性硬算到底。`;
 }
 
-async function chat({ content, systemRole, signal, onText, onThink, sessionKey, freshSession = false }) {
+async function chat({ content, systemRole, signal, onText, onThink, sessionKey, freshSession = false, live }) {
   let sessionId = crypto.randomBytes(16).toString('hex');
   if (MODE === 'session' && sessionKey) {
     sessionId = (!freshSession && sessions.get(sessionKey)) || sessionId;
@@ -357,6 +357,7 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
   const MAX_TURN_MS = Number(ENV.ADP_MAX_TURN_MS || 1800000);
   const startedAt = Date.now();
   let lastActivityAt = Date.now();
+  if (live) live.lastActivityAt = lastActivityAt;
   const reader = r.body.getReader();
   const nextLimit = () => {
     const now = Date.now();
@@ -454,6 +455,7 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
         }
       }
     }
+    if (live) { live.think = think.length; live.text = text.length; live.lastActivityAt = lastActivityAt; }
   };
 
   let timedOut = false;
@@ -739,6 +741,15 @@ const server = http.createServer(async (req, res) => {
     const mk = (delta, finish = null) => pick(id, delta, finish, reqModel);
     const ac = new AbortController();
     let pingTimer = null;
+    // 空帧期进度提示：实测思考停住后正文迟迟不来，这段能长达 155～240 秒，
+    // 期间前台一个字都收不到，看着就像反代死了。chat() 会把「上游还在不在推帧」写进 live，
+    // 这里据此往 reasoning_content 里插进度行（DSH 实时滚动显示思考）。
+    const SILENCE_MS = 20000;
+    const NOTE_EVERY_MS = 30000;
+    const live = { think: 0, text: 0, lastActivityAt: Date.now() };
+    let lastContentAt = Date.now();
+    let nextNoteAt = lastContentAt + SILENCE_MS;
+    const markContent = () => { lastContentAt = Date.now(); nextNoteAt = lastContentAt + SILENCE_MS; };
     // Node 18+ 中 req 在读完 POST body 后就已触发 close，必须监听 res.close 才能感知客户端中途点停止/断连
     const onClientDisconnect = () => {
       if (res.writableEnded) return;
@@ -862,7 +873,15 @@ const server = http.createServer(async (req, res) => {
       res.write(`data: ${JSON.stringify(mk({ role: 'assistant', content: '' }))}\n\n`);
       // 定时发 SSE 注释心跳，防止扣住大文件 <toolcall> 或内部重试期间客户端读超时断连
       pingTimer = setInterval(() => {
-        if (!res.writableEnded) res.write(': ping\n\n');
+        if (res.writableEnded) return;
+        res.write(': ping\n\n');
+        const now = Date.now();
+        if (now < nextNoteAt) return;
+        nextNoteAt = now + NOTE_EVERY_MS;
+        const idleSec = Math.round((now - live.lastActivityAt) / 1000);
+        const upstream = idleSec < 5 ? '上游仍在推帧，没有断流' : `上游已 ${idleSec} 秒没推帧`;
+        const note = `\n\n[代理提示：${upstream}；已静默 ${Math.round((now - lastContentAt) / 1000)} 秒，思考 ${live.think} 字、正文 ${live.text} 字]\n\n`;
+        res.write(`data: ${JSON.stringify(mk({ reasoning_content: note }))}\n\n`);
       }, 15000);
     }
 
@@ -897,9 +916,11 @@ const server = http.createServer(async (req, res) => {
         fullContent: flattenCompact(nonSystem),
         systemRole: systemToSend,
         sessionKey,
+        live,
         signal: ac.signal,
         onText: (d, full) => {
           if (!stream) return;
+          markContent();
           pendingText += d;
           let safe;
           while ((safe = takeSafe(pendingText))) {
@@ -914,7 +935,9 @@ const server = http.createServer(async (req, res) => {
           emitEarlyStandardCalls(full);
         },
         onThink: (d) => {
-          if (stream) res.write(`data: ${JSON.stringify(mk({ reasoning_content: d }))}\n\n`);
+          if (!stream) return;
+          markContent();
+          res.write(`data: ${JSON.stringify(mk({ reasoning_content: d }))}\n\n`);
         },
       };
 
