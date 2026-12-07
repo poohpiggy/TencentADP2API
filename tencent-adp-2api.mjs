@@ -404,16 +404,20 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
       if (event === 'reply') {
         const c = j?.payload?.content;
         const isFinal = j?.payload?.is_final === true;
+        // 第一条 reply 帧是用户消息回显，自带 is_final=true，一律不能当收尾信号。
+        // 原先靠「内容逐字节等于 content」识别回显，平台一旦归一化过就会漏判，
+        // sawFinal 在开头被置真，finish_reason=length 从此再也报不出来。
+        const isEcho = !echoed;
+        if (isEcho) echoed = true;
         if (typeof c === 'string' && c) {
-          // 第一条 reply 帧是用户消息回显，它自带 is_final=true，不能当收尾信号
-          if (!echoed) { echoed = true; if (c === content) continue; }
+          if (isEcho && c === content) continue;
           rateLimitStreak = 0;
           text += c;
           onText?.(c, text);
-        } else if (!echoed) {
+        } else if (isEcho) {
           continue;
         }
-        if (isFinal) sawFinal = true;
+        if (isFinal && !isEcho) sawFinal = true;
         continue;
       }
 
@@ -974,8 +978,10 @@ const server = http.createServer(async (req, res) => {
       // 这时按实测字/token 比例估算，避免客户端拿到全 0 的 usage。
       // 输出比例实测 8 次真 token_stat：2.08 / 2.12 / 2.24 / 2.25 / 2.32 / 2.33 / 2.54 / 2.94，
       // 均值 2.35，取 2.3（误差约 ±20%；代码类内容偏高，实测到过 2.94）。
-      // prompt 只算代理自己发出去的内容：平台 input_count 还会带上平台侧注入的系统提示，
-      // 实测同样 80 字左右的输入，触发知识库路由时 4212 token、不触发时 35 token，差 120 倍，没法用固定基数补。
+      // prompt 按 fullContent（flattenCompact 后的整段历史）加本轮要发的 system 估算 ——
+      // OpenAI 语义下 prompt_tokens 就是模型这一轮看到的全部，session 模式下上游会话里留着的历史也算在内。
+      // 估不到的是平台侧自己注入的系统提示：平台 input_count 实测能差 120 倍
+      // （同样 80 字左右的输入，触发知识库路由时 4212 token、不触发时 35 token），没有固定基数可补。
       const estimated = !result.usage && result.sawFinal;
       const usage = result.usage || (estimated
         ? (() => {
