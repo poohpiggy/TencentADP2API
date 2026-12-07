@@ -63,6 +63,14 @@ const CHUNK_MAX_CHARS = Math.round(CHUNK_CHARS * 4 / 3);
 const DRAFT_CHARS = Number(ENV.ADP_DRAFT_CHARS ?? 2500);
 // session 模式跑满 N 轮后主动丢掉会话，下一轮自动灌压缩历史续传（0 = 关闭）
 const SESSION_MAX_TURNS = Number(ENV.ADP_SESSION_MAX_TURNS ?? 0);
+// 模型只吐一句「我先确认/查看/开始搭建…」却漏放 <toolcall> 时的自动重试次数（0 = 关闭）
+const PROMISE_RETRIES = Number(ENV.ADP_PROMISE_RETRIES ?? 1);
+const PROMISE_HEAD_CH = /^[好我先现接马让首下明没]/;
+const PROMISE_START_RE = /^(?:好的[，,。！!\s]*|明白[，,。！!\s]*|没问题[，,。！!\s]*)?(?:我(?:们)?(?:先|现在|马上|接下来|将|会|去)?|现在(?:我|先)?|接下来(?:我|先)?|先(?:来|去|把)?|让我(?:先)?|首先(?:我)?)(?:去|来|将|会|要|开始)?(?:确认|查看|检查|读取|浏览|列出|搜索|查找|探索|分析|搭建|编写|创建|修改|编辑|运行|执行|测试|验证|梳理|了解|看看|查一下|准备)/;
+const isActionPromiseOnly = (s) => {
+  const t = String(s || '').trim();
+  return t.length > 0 && t.length <= 160 && !/[？?]\s*$/.test(t) && PROMISE_START_RE.test(t);
+};
 
 const sessions = new Map();
 const sessionTurns = new Map();
@@ -386,8 +394,9 @@ function buildToolBlock(tools) {
   return '\n\n【本机工具调用协议】\n'
     + '本平台每轮都会强制你调用 task_done 工具，你写给用户的回复正文，就是 task_done 的 final_response 参数内容。\n'
     + '你没有任何本机权限，也没有下面这些平台函数 —— 它们只能通过 final_response 里的纯文本 <toolcall> 块来调用，由客户端解析后真正执行。\n'
-    + '\n需要调用本机工具时，必须把下面这种块原样、完整写进 final_response（前面可以先写一句说明），不要加别的包装、不要用代码块：\n'
+    + '\n需要调用本机工具时，直接在 final_response 里原样写出下面这种块（不要加代码块或别的包装；若前面附简短说明，也必须把 <toolcall> 块紧跟在同一条 final_response 里）：\n'
     + '<toolcall>\n{"name": "工具名", "arguments": {"参数名": "参数值"}}\n</toolcall>\n'
+    + '\n严禁只输出「我先确认/查看/开始搭建…」之类的准备预告而不附带 <toolcall> —— 只要 final_response 里没有 <toolcall>，客户端就会认为你已答完并立刻停机等待用户，不会自动进入下一轮。'
     + '\n一次要调用多个工具就写多个 <toolcall> 块。不需要工具时，final_response 直接写正常回答，不要出现 <toolcall>。'
     + '\n严禁在 final_response 里声称你已经写好了文件 / 跑完了命令 —— 你做不到，只有客户端执行 <toolcall> 之后才算数。\n'
     + `\n可用工具（本机执行，调用后客户端会真的跑，结果会回传给你）：\n${defs}\n`
@@ -861,6 +870,7 @@ const server = http.createServer(async (req, res) => {
     let pendingText = '';     // 可能是标记开头的尾巴
     let sentText = '';        // 已经发给客户端的正文
     let nextHoldLog = 2000;   // 长工具调用参数进度日志阈值
+    let holdingPromiseDone = false; // 开头是否已确认不是空头行动预告
     const toolPropsByName = new Map(
       tools.map((t) => {
         const fn = t.function || t;
@@ -936,6 +946,25 @@ const server = http.createServer(async (req, res) => {
     };
     const takeSafe = (buf) => {
       const idx = buf.search(hold);
+      // 工具模式下刚开头 160 字内若像「我先确认/查看/开始搭建…」行动预告，先暂扣到出现下文或超过 160 字，
+      // 防止只吐一句空话就停机时已把正文流给客户端、失去自动重试机会；普通问答首字不命中则 0 延迟放行。
+      if (useTools && PROMISE_RETRIES > 0 && !sentText && !holdingPromiseDone) {
+        const upTo = idx === -1 ? buf : buf.slice(0, idx);
+        const trimmed = upTo.trimStart();
+        if (trimmed) {
+          const looksLikePromise = trimmed.length <= 16
+            ? PROMISE_HEAD_CH.test(trimmed)
+            : PROMISE_START_RE.test(trimmed);
+          const brokeOut = upTo.length >= 160
+            || /[？?]/.test(upTo)
+            || /\n\s*[^\s<`{]/.test(upTo);
+          if (looksLikePromise && !brokeOut && idx === -1) return '';
+          if (looksLikePromise && !brokeOut && idx > 0) return '';
+        } else if (idx === -1 && buf.length < 16) {
+          return '';
+        }
+        holdingPromiseDone = true;
+      }
       if (idx === -1) return buf;
       if (idx > 0) return buf.slice(0, idx);
 
@@ -1068,6 +1097,23 @@ const server = http.createServer(async (req, res) => {
         ({ finalCalls, finalText, shells } = parseResult(result));
       }
 
+      // 模型在多 Agent 上偶发只回一句「我先确认/查看/开始搭建…」却漏放 <toolcall>（客户端会直接停机），
+      // 此时开场白已被扣住未流给客户端（或非流式尚未回包），自动附带强制调用提示换新会话重试一次。
+      for (let pTry = 0; pTry < PROMISE_RETRIES && useTools && !finalCalls.length && !sentText && !earlyEmitted.length && isActionPromiseOnly(finalText); pTry++) {
+        log(`⚠ 模型只输出了空头行动预告未附 <toolcall>（${finalText.length} 字），自动重试要求直接调用工具（${pTry + 1}/${PROMISE_RETRIES}）`);
+        if (stream) res.write(`data: ${JSON.stringify(mk({ reasoning_content: '\n\n[代理提示：模型只输出了行动预告未调用工具，正在自动重试直接执行…]\n\n' }))}\n\n`);
+        pendingText = '';
+        nextHoldLog = 2000;
+        holdingPromiseDone = true;
+        const base = callOpts.fullContent || content;
+        result = await chatWithGate({
+          ...callOpts,
+          content: `${base}\n\n[系统提示：上一轮你的回复正文只写了「${finalText.trim()}」这句准备预告，没有包含任何 <toolcall> 工具调用，导致客户端直接停机等待！请不要只写口头预告或解释，直接在这一轮的 final_response 里输出 <toolcall>{"name":"工具名","arguments":{...}}</toolcall> 立即调用工具执行（如果不需要调用工具，请直接给出完整最终答复）。]`,
+          freshSession: true,
+        });
+        ({ finalCalls, finalText, shells } = parseResult(result));
+      }
+
       // 工具调用输出过长被上游中途截断（无 usage、无 is_final 收尾帧、未闭合）时，自动要求模型精简为 6000 字内骨架重试一次，
       // 复用已发出的 earlyEmitted header/file_path，让 DSH 无感接续完成任务。
       const isTruncatedCall = (res, calls) => useTools && !calls.length && !res.usage && !res.sawFinal
@@ -1094,6 +1140,23 @@ const server = http.createServer(async (req, res) => {
               nextHoldLog += 2000;
             }
           },
+        });
+        ({ finalCalls, finalText, shells } = parseResult(result));
+      }
+
+      // 模型在多 Agent 上偶发只回一句「我先确认/查看/开始搭建…」却漏放 <toolcall>（客户端会直接停机），
+      // 此时开场白已被扣住未流给客户端（或非流式尚未回包），自动附带强制调用提示换新会话重试一次。
+      for (let pTry = 0; pTry < PROMISE_RETRIES && useTools && !finalCalls.length && !sentText && !earlyEmitted.length && isActionPromiseOnly(finalText); pTry++) {
+        log(`⚠ 模型只输出了空头行动预告未附 <toolcall>（${finalText.length} 字），自动重试要求直接调用工具（${pTry + 1}/${PROMISE_RETRIES}）`);
+        if (stream) res.write(`data: ${JSON.stringify(mk({ reasoning_content: '\n\n[代理提示：模型只输出了行动预告未调用工具，正在自动重试直接执行…]\n\n' }))}\n\n`);
+        pendingText = '';
+        nextHoldLog = 2000;
+        holdingPromiseDone = true;
+        const base = callOpts.fullContent || content;
+        result = await chatWithGate({
+          ...callOpts,
+          content: `${base}\n\n[系统提示：上一轮你的回复正文只写了「${finalText.trim()}」这句准备预告，没有包含任何 <toolcall> 工具调用，导致客户端直接停机等待！请不要只写口头预告或解释，直接在这一轮的 final_response 里输出 <toolcall>{"name":"工具名","arguments":{...}}</toolcall> 立即调用工具执行（如果不需要调用工具，请直接给出完整最终答复）。]`,
+          freshSession: true,
         });
         ({ finalCalls, finalText, shells } = parseResult(result));
       }
