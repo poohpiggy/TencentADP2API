@@ -53,7 +53,8 @@
 
 - 📖 **[如何获取 AppKey 与控制台推荐参数](docs/appkey-guide.md)** — 图文教程：创建多 Agent 协作模式智能体、选模型、温度 `0`、最大输出长度 `128000`、深度思考 + 推理强度深度、发布与复制 AppKey
 - 🛠️ **[工具调用桥接与 9 种已支持格式](docs/tool-calling.md)** — 为什么教育版不能用官方原生网关，以及解析器说明
-- ⚙️ **[全部配置项、故障排查与更新记录](docs/config-and-faq.md)** — 环境变量说明、常见报错排查、兼容性限制与 Changelog
+- ⚙️ **[全部配置项与故障排查](docs/config-and-faq.md)** — 环境变量说明、常见报错排查、兼容性与已知限制
+- 📝 **[更新记录](docs/changelog.md)** — 各版本改动明细（v1.0.0 起）
 - 🧪 **[控制台模型配置实测记录](docs/console-config-tests.md)** — 多 Agent 模式的实测矩阵、空帧期现象、`is_final` 收尾信号与截断对照实验，以及单 Agent 模式的历史数据
 
 ---
