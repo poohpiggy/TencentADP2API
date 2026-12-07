@@ -56,7 +56,7 @@ const MAX_CONCURRENT = Number(ENV.ADP_MAX_CONCURRENT ?? 3);
 const MIN_INTERVAL_MS = Number(ENV.ADP_MIN_INTERVAL_MS ?? 350);
 const MAX_RETRIES = Number(ENV.ADP_MAX_RETRIES ?? 4);
 const RETRY_BASE_MS = Number(ENV.ADP_RETRY_BASE_MS ?? 2500);
-// 单轮正文/单次工具参数的建议字数下限（上限按 4/3 算，默认即 6000～8000）
+// 工具调用被平台截断后，自动精简重试时要求的单次字数（上限按 4/3 算，默认即 6000～8000）
 const CHUNK_CHARS = Number(ENV.ADP_CHUNK_CHARS ?? 6000);
 const CHUNK_MAX_CHARS = Math.round(CHUNK_CHARS * 4 / 3);
 // 救场重试时带上的「思考草稿」长度
@@ -309,8 +309,7 @@ function buildToolBlock(tools) {
     + '\n一次要调用多个工具就写多个 <toolcall> 块。不需要工具时，final_response 直接写正常回答，不要出现 <toolcall>。'
     + '\n严禁在 final_response 里声称你已经写好了文件 / 跑完了命令 —— 你做不到，只有客户端执行 <toolcall> 之后才算数。\n'
     + `\n可用工具（本机执行，调用后客户端会真的跑，结果会回传给你）：\n${defs}\n`
-    + '\n注意：当前接口仅支持纯文本，不支持直接查看图片，请勿调用读取图片类工具。'
-    + `\n- 遇到复杂任务（如多文档分析、编写大文件）请拆成多轮小步推进：单次 write 内容尽量控制在 ${CHUNK_CHARS}～${CHUNK_MAX_CHARS} 字以内（更长易被平台中途截断），大文件请先 write 写入基础骨架，再分次 edit 补充细节，不要在单轮里一次性硬算到底。`;
+    + '\n注意：当前接口仅支持纯文本，不支持直接查看图片，请勿调用读取图片类工具。';
 }
 
 async function chat({ content, systemRole, signal, onText, onThink, sessionKey, freshSession = false, live }) {
