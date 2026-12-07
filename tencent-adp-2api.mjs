@@ -56,8 +56,6 @@ const MAX_RETRIES = Number(ENV.ADP_MAX_RETRIES ?? 4);
 const RETRY_BASE_MS = Number(ENV.ADP_RETRY_BASE_MS ?? 2500);
 
 const sessions = new Map();
-// session 模式下 system 只发一次的记录（省 token）
-const systemSent = new Set();
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
 // 上游全局门禁：限制在途并发 + 平滑发车间隔 + 遇 460011 全局冷却，
@@ -188,8 +186,8 @@ function flatten(msgs) {
       continue;
     }
     if (!txt) continue;
+    // 调用方已过滤 system / developer，这里只会是 tool 与 user
     if (role === 'tool') parts.push(`[工具结果 ${m?.name || m?.tool_call_id || ''}]\n${txt}`);
-    else if (role === 'system') parts.push(`[系统]\n${txt}`);
     else parts.push(`[用户]\n${txt}`);
   }
   return parts.join('\n\n');
@@ -244,6 +242,10 @@ function flattenCompact(msgs, maxChars = 24000) {
   return `${head}\n\n...（更早历史已压缩）...\n\n${joined.slice(-tailBudget)}`;
 }
 
+/** 与 extractCalls() 里 clean 的收尾处理保持一致（压掉 3+ 换行再 trim），用于比较
+ *  「已发正文」和「解析后的干净正文」；否则已发正文末尾的空白被 trim 掉会让前缀对不上 */
+const normTail = (s) => String(s || '').replace(/\n{3,}/g, '\n\n').trim();
+
 /** 把 JSON Schema 压缩成简短类型提示（递归最多 3 层），让模型首次调用复杂嵌套工具就能写对 */
 function fmtParamType(s, depth = 0) {
   if (!s || typeof s !== 'object') return '';
@@ -292,18 +294,17 @@ function buildToolBlock(tools) {
     + '\n- 遇到复杂任务（如多文档分析、编写大文件）请拆成多轮小步推进：单次 write 内容尽量控制在 6000～8000 字以内（更长易被平台中途截断），大文件请先 write 写入基础骨架，再分次 edit 补充细节，不要在单轮里一次性硬算到底。';
 }
 
-async function chat({ content, systemRole, signal, onText, onThink, sessionKey, freshSession = false, disableThinkCap = false }) {
+async function chat({ content, systemRole, signal, onText, onThink, sessionKey, freshSession = false }) {
   let sessionId = crypto.randomBytes(16).toString('hex');
   if (MODE === 'session' && sessionKey) {
     sessionId = (!freshSession && sessions.get(sessionKey)) || sessionId;
     // 有上限的 LRU：Map 保留插入顺序，超了删最早那条，
-    // 否则长时间运行 sessions / systemSent 只增不减。
+    // 否则长时间运行 sessions 只增不减。
     sessions.delete(sessionKey);
     sessions.set(sessionKey, sessionId);
     if (sessions.size > MAX_SESSIONS) {
       const oldest = sessions.keys().next().value;
       sessions.delete(oldest);
-      systemSent.delete(oldest);
     }
   }
 
@@ -346,10 +347,18 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
   // 思考已结束但迟迟不吐正文时，用更短的 THINK_HANG_MS 及时止损，不必干等 90 秒。
   const IDLE_MS = Number(ENV.ADP_IDLE_MS || 90000);
   const THINK_HANG_MS = Number(ENV.ADP_THINK_HANG_MS || 25000);
-  const MAX_THINK_CHARS = disableThinkCap ? 0 : Number(ENV.ADP_MAX_THINK_CHARS ?? 12000);
+  // 上游假死前会反复推「思考已完成」的空帧（status=success 且 debugging 为空）。
+  // 连续看到 2 帧就把等待上限缩到 THINK_DONE_MS，不必再干等 THINK_HANG_MS。
+  const THINK_DONE_MS = Number(ENV.ADP_THINK_DONE_MS || 8000);
+  const MAX_THINK_CHARS = Number(ENV.ADP_MAX_THINK_CHARS ?? 12000);
   let lastActivityAt = Date.now();
+  let thinkDoneHits = 0;
+  let thinkDone = false;
   const reader = r.body.getReader();
-  const activeIdleMs = () => (think && !text ? Math.min(IDLE_MS, THINK_HANG_MS) : IDLE_MS);
+  const activeIdleMs = () => {
+    if (thinkDone && !text) return THINK_DONE_MS;
+    return think && !text ? Math.min(IDLE_MS, THINK_HANG_MS) : IDLE_MS;
+  };
   const makeIdleErr = (limit) => {
     const err = new Error('upstream idle timeout');
     err.code = 'IDLE';
@@ -401,7 +410,17 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
         const c = Array.isArray(procs) && procs.length
           ? procs.map((p) => p?.debugging?.content || '').join('')
           : (j?.payload?.content ?? j?.payload?.text ?? '');
-        if (typeof c !== 'string' || !c) continue;
+        if (typeof c !== 'string' || !c) {
+          // 空帧 + status=success = 上游宣告「思考已完成」却不出正文；
+          // 只看一帧可能是正常收尾后正文还在路上，连续 2 帧才按假死前兆处理
+          const p0 = Array.isArray(procs) && procs[0] ? procs[0] : null;
+          if (p0?.status === 'success' && !thinkDone && ++thinkDoneHits >= 2) {
+            thinkDone = true;
+            lastActivityAt = Date.now();
+            log(`⚠ 上游连续推送「${p0.title || '思考已完成'}」空帧，${THINK_DONE_MS}ms 内无正文将按假死收尾`);
+          }
+          continue;
+        }
         lastActivityAt = Date.now();
         rateLimitStreak = 0;
         think += c;
@@ -478,7 +497,9 @@ async function chatWithGate(opts) {
   let emittedAny = false;
   let thinkRetries = 0;
   let curContent = opts.content;
-  let freshSession = false;
+  // 调用方（空 DSML / 截断重试）要新会话时直接带上：上游会话里已经留着失败的那一轮，
+  // 再灌一遍全量历史只会让上下文翻倍
+  let freshSession = !!opts.freshSession;
   const wrapped = {
     ...opts,
     onText: (d, full) => { emittedAny = true; opts.onText?.(d, full); },
@@ -488,7 +509,9 @@ async function chatWithGate(opts) {
   for (let attempt = 0; ; attempt++) {
     await acquireSlot(opts.signal);
     try {
-      const res = await chat({ ...wrapped, content: curContent, freshSession, disableThinkCap: thinkRetries > 0 });
+      // 救场重试同样保留思考上限：实测关掉上限后第二轮思考会一路烧到 3 万多字再假死，
+      // 白等两分多钟还是 0 正文；留着上限能在 1.2 万字就止损
+      const res = await chat({ ...wrapped, content: curContent, freshSession });
       // 上游偶发 0 字秒断（既无正文、无思考也无 usage），在未向客户端输出任何内容前自动重试一次
       if (!res.text && !res.think && !res.usage && !emittedAny && attempt < 1) {
         log('⚠ 上游返回空流（0 字无 usage），自动重试一次');
@@ -702,7 +725,6 @@ const server = http.createServer(async (req, res) => {
     // 调试用：把客户端发来的 system 原文落盘，方便导入到别处
     if (ENV.COPY_DUMP_SYSTEM === '1' && systemRole) {
       try {
-        const fs = await import('node:fs');
         fs.writeFileSync('system-prompt.txt', systemRole, 'utf8');
         log(`system prompt 已写入 system-prompt.txt（${systemRole.length} 字）`);
       } catch { /* 忽略 */ }
@@ -895,7 +917,6 @@ const server = http.createServer(async (req, res) => {
       };
 
       let result = await chatWithGate(callOpts);
-      if (systemToSend) systemSent.add(sessionKey);
       let { finalCalls, finalText } = parseResult(result);
 
       // 模型偶发吐出空的 DSML/toolcall 外壳（没有任何有效参数），未向客户端发过正文/header 前自动重试一次
@@ -907,6 +928,7 @@ const server = http.createServer(async (req, res) => {
         result = await chatWithGate({
           ...callOpts,
           content: `${base}\n\n[系统提示：上一轮你输出了残缺或空的工具调用标记（如空的 DSML），没有提供任何参数。请严格使用 <toolcall>{"name":"工具名","arguments":{"参数名":"参数值"}}</toolcall> 格式重新输出完整参数，不要留空！]`,
+          freshSession: true,
         });
         ({ finalCalls, finalText } = parseResult(result));
       }
@@ -928,6 +950,7 @@ const server = http.createServer(async (req, res) => {
         result = await chatWithGate({
           ...callOpts,
           content: `${base}\n\n[系统提示：上一轮你的工具调用输出达到 ${result.text.length} 字，触发平台单轮上限被强行截断！${toolHint}将单次内容严格精简在 6000 字以内（大文件先写完整可运行的基础骨架，后续再通过 edit 补充细节），严禁再单次输出超过 8000 字！]`,
+          freshSession: true,
           onText: (d) => {
             if (!stream) return;
             pendingText += d;
@@ -941,6 +964,13 @@ const server = http.createServer(async (req, res) => {
       }
 
       const usage = result.usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
+      // 上游没给 success token_stat 就说明这一轮没正常收尾（多半被截断），
+      // 按 finish_reason=length 上报，客户端才能区分「答完了」和「被掐了」
+      const truncated = !result.usage;
+      const finishReason = finalCalls.length ? 'tool_calls' : (truncated ? 'length' : 'stop');
+      if (truncated && result.text) {
+        log(`⚠ 上游未返回 token_stat，正文 ${result.text.length} 字可能被截断，按 finish_reason=length 上报`);
+      }
 
       // 调试：解析出空结果但上游确有内容时，把原文打出来（ADP_DEBUG=1 才启用）
       if (ENV.ADP_DEBUG && useTools && !finalCalls.length && !finalText && result.text) {
@@ -978,7 +1008,7 @@ const server = http.createServer(async (req, res) => {
               ...(result.think ? { reasoning_content: result.think } : {}),
               ...(finalCalls.length ? { tool_calls: finalCalls } : {}),
             },
-            finish_reason: finalCalls.length ? 'tool_calls' : 'stop',
+            finish_reason: finishReason,
           }],
           usage,
         });
@@ -987,11 +1017,16 @@ const server = http.createServer(async (req, res) => {
       // 流式收尾：有工具调用时，被扣住的尾巴主要是调用文本，不能原样发出去；
       // 但如果 finalText 比已发正文更长（例如调用前有普通句子被扣住），只补发干净的差额部分。
       // 没解析出调用但尾巴仍有标记痕迹时整段丢弃，避免残缺脚本糊到聊天里。
+      // 注意：clean 会把 3+ 换行压成 2 并 trim，直接拿原串比前缀可能对不上，
+      // 所以原串对不上时再两边同样归一化后比一次（归一化会吃掉空白，只当兜底）。
       if (finalCalls.length) {
-        if (finalText && finalText.length > sentText.length && finalText.startsWith(sentText)) {
-          const restClean = finalText.slice(sentText.length);
-          if (restClean) res.write(`data: ${JSON.stringify(mk({ content: restClean }))}\n\n`);
+        let restClean = finalText.startsWith(sentText) ? finalText.slice(sentText.length) : '';
+        if (!restClean) {
+          const sentN = normTail(sentText);
+          const finalN = normTail(finalText);
+          if (finalN.length > sentN.length && finalN.startsWith(sentN)) restClean = finalN.slice(sentN.length);
         }
+        if (restClean) res.write(`data: ${JSON.stringify(mk({ content: restClean }))}\n\n`);
       } else {
         const hasMark = /DSML|tool[\s_-]?call|invoke\s+name|parameter\s+name|<\s*(?:[|｜]\s*){2}/i.test(pendingText);
         if (hasMark) {
@@ -1040,7 +1075,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      res.write(`data: ${JSON.stringify({ ...mk({}, finalCalls.length ? 'tool_calls' : 'stop'), usage })}\n\n`);
+      res.write(`data: ${JSON.stringify({ ...mk({}, finishReason), usage })}\n\n`);
       res.write('data: [DONE]\n\n');
       return res.end();
     } catch (e) {

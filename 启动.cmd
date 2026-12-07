@@ -34,7 +34,7 @@ if "%COPY_MODE%"=="" set "COPY_MODE=session"
 REM --- load key=value pairs from config file (avoid call :label under chcp + CJK filename) ---
 if not "%CFG%"=="" (
   for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%CFG%") do (
-    if not "%%A"=="" if not "%%B"=="" set "%%A=%%B"
+    if not "%%A"=="" if not "%%B"=="" set "%%A=%%~B"
   )
 )
 

@@ -30,6 +30,8 @@ COPY_MODE=session
 # ADP_MAX_SESSIONS=500
 # ADP_IDLE_MS=90000
 # ADP_THINK_HANG_MS=25000
+# 上游连续推送「思考已完成」空帧后仍不出正文的假死阈值（默认 8000）
+# ADP_THINK_DONE_MS=8000
 # ADP_THINK_RETRIES=1
 # 单轮思考字数上限（默认 12000，超限自动刹车并带草稿重试；填 0 关闭）
 # ADP_MAX_THINK_CHARS=12000
