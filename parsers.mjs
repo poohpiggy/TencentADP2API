@@ -52,6 +52,25 @@ function scrubMarkup(s) {
   return out;
 }
 
+/** 单反引号行内代码的区间。三反引号围栏不算 —— 围栏块是受支持的调用格式。 */
+function inlineCodeSpans(text) {
+  const src = String(text || '');
+  const spans = [];
+  const re = /```[\s\S]*?(?:```|$)|`[^`\n]*`?/g;
+  let m;
+  while ((m = re.exec(src))) {
+    if (m[0].startsWith('```')) continue;
+    spans.push([m.index, m.index + m[0].length]);
+  }
+  return spans;
+}
+
+/** 模型在行内代码里引用协议（`<toolcall>{"name":...}</toolcall>`）时只是举例，不该被执行 */
+function isInsideInlineCode(text, pos) {
+  if (typeof pos !== 'number' || pos < 0) return false;
+  return inlineCodeSpans(text).some(([s, e]) => pos >= s && pos < e);
+}
+
 function safePrefix(buf) {
   const idx = buf.search(/[<`]/);
   if (idx === -1) return buf;                 // 没有可疑字符，整段可发
@@ -315,6 +334,7 @@ function extractToolcallXml(text, allowed) {
       id: 'call_' + crypto.randomBytes(8).toString('hex'),
       type: 'function',
       function: { name, arguments: JSON.stringify(args) },
+      _pos: m.index,
     });
     clean = clean.replace(m[0], '');
   }
@@ -341,6 +361,7 @@ function extractPseudoCalls(text, allowed) {
       id: 'call_' + crypto.randomBytes(8).toString('hex'),
       type: 'function',
       function: { name, arguments: JSON.stringify(args) },
+      _pos: m.index,
     });
   }
   return calls;
@@ -437,6 +458,7 @@ function extractBareJsonArgs(text, tools) {
         type: 'function',
         function: { name: f.name, arguments: JSON.stringify(obj) },
         _span: [spanStart, spanEnd],
+        _pos: spanStart,
       });
       i = spanEnd - 1;
       break;
@@ -579,6 +601,7 @@ function extractCallsRaw(text, tools) {
       id: 'call_' + crypto.randomBytes(8).toString('hex'),
       type: 'function',
       function: { name: marks[i].name, arguments: JSON.stringify(args) },
+      _pos: marks[i].start,
     });
   }
 
@@ -606,7 +629,7 @@ function extractCallsRaw(text, tools) {
       const nl = inner.indexOf('\n');
       const info = (nl >= 0 ? inner.slice(0, nl) : inner).trim();
       const body = (nl >= 0 ? inner.slice(nl + 1) : '').trim();
-      fenced.push({ raw: f[0], info, body });
+      fenced.push({ raw: f[0], info, body, index: f.index });
     }
 
     // 页面里单独出现的「<任意文字 pwsh>」标签，表示接下来这个块是 pwsh 调用
@@ -622,7 +645,7 @@ function extractCallsRaw(text, tools) {
       return null;
     })();
 
-    for (const { raw, info, body } of fenced) {
+    for (const { raw, info, body, index } of fenced) {
       if (!info && !body) continue;
 
       let name = null;
@@ -653,7 +676,7 @@ function extractCallsRaw(text, tools) {
       try { args = JSON.parse(rest); } catch { args = { command: rest }; }
       if (!args || typeof args !== 'object' || Array.isArray(args)) args = { command: rest };
 
-      calls.push({ id: 'call_' + crypto.randomBytes(8).toString('hex'), type: 'function', function: { name, arguments: JSON.stringify(args) } });
+      calls.push({ id: 'call_' + crypto.randomBytes(8).toString('hex'), type: 'function', function: { name, arguments: JSON.stringify(args) }, _pos: index });
       acc = acc.replace(raw, '');   // 围栏本身也要从正文里删掉，否则会既执行又显示代码块
     }
 
@@ -673,7 +696,7 @@ function extractCallsRaw(text, tools) {
         const owner = defs.find((d) => key in (d.parameters?.properties || {}));
         if (!owner) continue;
 
-        calls.push({ id: 'call_' + crypto.randomBytes(8).toString('hex'), type: 'function', function: { name: owner.name, arguments: JSON.stringify({ [key]: val }) } });
+        calls.push({ id: 'call_' + crypto.randomBytes(8).toString('hex'), type: 'function', function: { name: owner.name, arguments: JSON.stringify({ [key]: val }) }, _pos: t.index });
         acc = acc.replace(t[0], '');
       }
     }
@@ -701,8 +724,12 @@ function extractCallsRaw(text, tools) {
 
 function extractCalls(text, tools) {
   const r = extractCallsRaw(text, tools);
+  // 行内代码里引用的调用块只是举例，不执行；围栏块照旧（那是受支持的调用格式）
+  const spans = inlineCodeSpans(text);
+  const calls = r.calls.filter((c) => !spans.some(([s, e]) => c._pos >= s && c._pos < e));
+  for (const c of calls) { delete c._pos; delete c._span; }
   // 空壳可能被 <toolcall> 吃掉（不会漏进正文），所以计数要扫原文
-  return { ...r, clean: stripDegenerateShells(r.clean, tools).text, shells: stripDegenerateShells(text, tools).count };
+  return { ...r, calls, clean: stripDegenerateShells(r.clean, tools).text, shells: stripDegenerateShells(text, tools).count };
 }
 
 export {
@@ -715,4 +742,5 @@ export {
   extractBareJsonArgs,
   extractCalls,
   stripDegenerateShells,
+  isInsideInlineCode,
 };

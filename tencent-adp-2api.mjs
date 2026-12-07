@@ -16,7 +16,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import {
-  extractCalls, filterUsableCalls, scrubMarkup, stripDegenerateShells,
+  extractCalls, filterUsableCalls, stripDegenerateShells, isInsideInlineCode,
 } from './parsers.mjs';
 
 // 自动读取同目录配置文件（按优先级取第一个存在的；不覆盖已有的系统环境变量）
@@ -255,6 +255,88 @@ function flattenCompact(msgs, maxChars = 24000) {
 /** 与 extractCalls() 里 clean 的收尾处理保持一致（压掉 3+ 换行再 trim），用于比较
  *  「已发正文」和「解析后的干净正文」；否则已发正文末尾的空白被 trim 掉会让前缀对不上 */
 const normTail = (s) => String(s || '').replace(/\n{3,}/g, '\n\n').trim();
+
+/** 把文本切成「反引号片段」和「普通片段」，下标保持不变。
+ *  模型经常在正文里用行内代码引用协议（`<toolcall>` blocks inside `final_response`），
+ *  那只是引用，不是真的吐了调用。 */
+function splitCodeSpans(s) {
+  const src = String(s || '');
+  const parts = [];
+  const re = /```[\s\S]*?(?:```|$)|`[^`\n]*`?/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(src))) {
+    if (m.index > last) parts.push({ code: false, text: src.slice(last, m.index) });
+    parts.push({ code: true, text: m[0] });
+    last = m.index + m[0].length;
+  }
+  if (last < src.length) parts.push({ code: false, text: src.slice(last) });
+  return parts;
+}
+
+/** 扣住的尾巴里是否还留着「真的像残缺工具调用」的标记；返回命中片段与位置，没有则 null。
+ *  反引号包住的一律不算；光秃秃的 <toolcall> 后面没有调用体也只是提及，不算。 */
+function findLeftoverMark(text, quoteEnd = -1) {
+  const src = String(text || '');
+  const masked0 = splitCodeSpans(src).map((p) => (p.code ? ' '.repeat(p.text.length) : p.text)).join('');
+  const masked = quoteEnd > 0 ? ' '.repeat(quoteEnd) + masked0.slice(quoteEnd) : masked0;
+
+  const hit = (re) => {
+    const m = re.exec(masked);
+    return m ? { index: m.index, snippet: src.slice(m.index, m.index + 120) } : null;
+  };
+
+  const dsml = hit(/<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML\s*(?:[|｜]\s*){1,2}[^>]*>/i)
+    || hit(/<\s*(?:[|｜]\s*){2}/);
+  if (dsml) return dsml;
+  const invoke = hit(/invoke\s+name\s*=\s*"[^"]*"/i) || hit(/parameter\s+name\s*=\s*"[^"]*"/i);
+  if (invoke) return invoke;
+
+  // <toolcall> 家族：开标签后面有调用体才算，光秃秃的 <toolcall> 只是提及
+  const openRe = /<\s*tool[\s_-]?call\b[^>]*>/gi;
+  let m;
+  while ((m = openRe.exec(masked))) {
+    const after = masked.slice(m.index + m[0].length);
+    if (/^\s*(?:<\s*\/\s*tool[\s_-]?call\b|$)/i.test(after)) continue;   // 空标签：只是提及
+    const look = after.slice(0, 200);
+    const hasBody = /^\s*(?:[{<]|"?name"?\s*[:=])/i.test(after)
+      || /\{\s*"|<\s*parameter\b|<\s*tool[\s_-]?name\b|<\s*arguments\b|invoke\s+name\s*=/i.test(look);
+    if (hasBody) return { index: m.index, snippet: src.slice(m.index, m.index + 120) };
+  }
+  return null;
+}
+
+/** 只把标签本身删掉，不吃后面的正文。
+ *  scrubMarkup 会从标记一路吃到下一个非标记字符，正文里提到 DSML / <toolcall> 时会连带吃掉整句。 */
+function stripTagsOnly(s) {
+  return String(s || '')
+    .replace(/<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML\s*(?:[|｜]\s*){1,2}[^>]*>/gi, '')
+    .replace(/<\s*\/?\s*(?:tool[\s_-]?call|tool[\s_-]?name|parameter|invoke|arguments|function_calls)\b[^>]*>/gi, '');
+}
+
+/** 已发出去的正文末尾若留着一个未配对的单反引号，说明扣住的尾巴开头是行内代码引用。
+ *  返回尾巴里属于那段行内代码的结束下标（不含），配不上则 -1。 */
+function quotedTailEnd(prefix, text) {
+  const p = String(prefix || '');
+  const t = String(text || '');
+  const i = p.lastIndexOf('`');
+  if (i < 0) return -1;
+  const after = p.slice(i + 1);
+  if (after.includes('`') || after.includes('\n')) return -1;
+  const close = t.indexOf('`');
+  if (close < 0 || t.slice(0, close).includes('\n')) return -1;
+  return close;
+}
+
+/** 尾巴里属于行内代码的部分原样保留，其余只删标签本身 */
+function scrubTail(text, quoteEnd = -1) {
+  const src = String(text || '');
+  const head = quoteEnd > 0 ? src.slice(0, quoteEnd) : '';
+  const body = splitCodeSpans(src.slice(head.length))
+    .map((p) => (p.code ? p.text : stripTagsOnly(p.text)))
+    .join('');
+  return head + body;
+}
 
 /** 把 JSON Schema 压缩成简短类型提示（递归最多 3 层），让模型首次调用复杂嵌套工具就能写对 */
 function fmtParamType(s, depth = 0) {
@@ -573,6 +655,7 @@ function looseDsmlCalls(text, tools) {
   const re = /parameter\s+name\s*=\s*"[^"]*"[^>]*>([\s\S]*?)(?=<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML|<\/?\|{1,2}\s*\/?\s*invoke|$)/gi;
   let m;
   while ((m = re.exec(text))) {
+    if (isInsideInlineCode(text, m.index)) continue;   // 行内代码里只是举例
     const v = m[1].replace(/<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML[^>]*>/gi, '').trim();
     if (!v) continue;
     calls.push({
@@ -796,6 +879,7 @@ const server = http.createServer(async (req, res) => {
       let m;
       let idx = 0;
       while ((m = re.exec(fullText))) {
+        if (isInsideInlineCode(fullText, m.index)) continue;   // 行内代码里只是举例，不提前发 header
         const name = m[1];
         if (!allowedToolNames.has(name)) continue;
         if (!earlyEmitted[idx]) {
@@ -1104,12 +1188,19 @@ const server = http.createServer(async (req, res) => {
         }
         if (restClean) res.write(`data: ${JSON.stringify(mk({ content: restClean }))}\n\n`);
       } else {
-        const hasMark = /DSML|tool[\s_-]?call|invoke\s+name|parameter\s+name|<\s*(?:[|｜]\s*){2}/i.test(pendingText);
-        if (hasMark) {
-          log(`⚠ 尾巴里还有标记但没解析出调用，已丢弃（${pendingText.length} 字）: ${JSON.stringify(pendingText.slice(0, 200))}`);
+        // 行内代码的开头反引号可能已经流给客户端了，配对信息只剩在 sentText 里
+        const tailPrefix = sentText.slice(sentText.lastIndexOf('\n') + 1);
+        const quoteEnd = quotedTailEnd(tailPrefix, pendingText);
+        const mark = findLeftoverMark(pendingText, quoteEnd);
+        if (mark) {
+          log(`⚠ 尾巴里还有标记但没解析出调用，已丢弃（${pendingText.length} 字）`);
+          log(`   命中片段（第 ${mark.index} 字处）: ${JSON.stringify(mark.snippet)}`);
         } else {
-          // 尾巴是原始扣住文本，不走 finalText，所以退化空壳要在这里再剥一次
-          const { text: tail, count } = stripDegenerateShells(scrubMarkup(pendingText), tools);
+          // 尾巴是原始扣住文本，不走 finalText，所以退化空壳要在这里再剥一次；
+          // 反引号片段原样保留，普通片段只删标签本身 —— 这一段已经判定是「提及」而不是残缺调用，
+          // 用 scrubMarkup 会把标记后面跟着的正文一起吃掉
+          const scrubbed = scrubTail(pendingText, quoteEnd);
+          const { text: tail, count } = stripDegenerateShells(scrubbed, tools);
           if (count) log(`⚠ 尾巴里有 ${count} 个退化的工具调用空壳，已剥掉`);
           if (tail) res.write(`data: ${JSON.stringify(mk({ content: tail }))}\n\n`);
         }
