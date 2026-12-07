@@ -68,7 +68,7 @@ JSON 里的参数容器字段名支持：`arguments` / `args` / `params` / `para
 
 > the tools available are: ask_user, task_done... the user_specific_task_goals mention write, edit, read, bash tools. However the actual function list only includes ask_user and task_done... "You can ONLY use the given tools, DO NOT use tools that do not exist."
 
-所以 `buildToolBlock()` 的提示词写成顺着平台规矩走：明确告诉模型「回复正文就是 `task_done` 的 `final_response`，把 `<toolcall>` 块原样写进 `final_response`」，并禁止它声称自己已经写好文件。**实测**（改完后端到端 4 轮）：
+所以 `buildToolBlock()` 的提示词写成顺着平台规矩走：明确告诉模型「回复正文就是 `task_done` 的 `final_response`，客户端看不见 `task_done` 本身，只收 `final_response` 文本，所以调它不会终止外部多轮循环；把 `<toolcall>` 块原样写进 `final_response`」，并禁止它声称自己已经写好文件、也禁止只写口头预告不附 `<toolcall>`。**实测**（改完后端到端 4 轮）：
 
 | 轮 | 动作 | 耗时 | 结果 |
 |---|---|---|---|

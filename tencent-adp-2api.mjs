@@ -393,6 +393,7 @@ function buildToolBlock(tools) {
   }).join('\n');
   return '\n\n【本机工具调用协议】\n'
     + '本平台每轮都会强制你调用 task_done 工具，你写给用户的回复正文，就是 task_done 的 final_response 参数内容。\n'
+    + '注意：客户端根本看不见 task_done 调用本身，只接收 final_response 的文本 —— 所以调用 task_done 只是本轮的输出通道，绝对不会提前终止你的外部多轮任务循环；只要 final_response 里写了 <toolcall>，客户端就会在本地执行工具并把结果发回给你开启下一轮。\n'
     + '你没有任何本机权限，也没有下面这些平台函数 —— 它们只能通过 final_response 里的纯文本 <toolcall> 块来调用，由客户端解析后真正执行。\n'
     + '\n需要调用本机工具时，直接在 final_response 里原样写出下面这种块（不要加代码块或别的包装；若前面附简短说明，也必须把 <toolcall> 块紧跟在同一条 final_response 里）：\n'
     + '<toolcall>\n{"name": "工具名", "arguments": {"参数名": "参数值"}}\n</toolcall>\n'
