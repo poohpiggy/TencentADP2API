@@ -48,8 +48,10 @@
 
 ```
 req content=… system=… tools=33 useTools=true stream=true ctx=session
-resp text=… think=… calls=1 clean=0字 usage=1234 system=sent
+resp text=… think=… calls=1 clean=0字 usage=1234 is_final=true system=sent
 ```
+
+`usage` 带 `(估算)` 后缀说明平台没给 `success` token_stat，是代理按 2.3 字/token 估的；`is_final=false` 且 `usage=0` 才是没正常收尾。
 
 ---
 
@@ -57,6 +59,7 @@ resp text=… think=… calls=1 clean=0字 usage=1234 system=sent
 
 - **适用范围**：推荐用**多 Agent 协作模式**的应用（只挂 1 个 Agent、`DeepSeek-V4.1-Flash-1017（原厂）`、深度思考开、推理强度深度，见 [AppKey 教程](appkey-guide.md)）。短 / 中等任务开箱即用；长任务也能出完整正文（实测 15,438 字、HTML 闭合），但要能忍受 160～240 秒的空帧期和 5～9 分钟的总耗时。v1.0.4 起代理默认不再对长思考和空帧期动手，**不需要额外配置**。平台单轮输出还受控制台「最大输出长度」约束 —— 实测设为 `8000` 时约 1.6 万字即被截断，`128000` 没有这条线。叠加 50 轮上下文记忆与文本级工具桥接，**适合日常辅助与中小型任务，不适合大型多文件工程项目**（大项目建议使用原生 function calling 网关）。
 - **截断判定**：长任务正常结束时平台不给 `success` token_stat，但**最后一条 `reply` 帧一定带 `is_final:true`**（可能是空 content 的收尾帧）；被平台真截断时流直接断，没有收尾帧。代理据此判定「没有 token_stat **且** 没有 `is_final` 收尾帧」才报 `finish_reason=length`。注意第一条 `reply` 是用户消息回显、自带 `is_final:true`，必须排除。实测对照见 [实测记录](console-config-tests.md#is_final-与-finish_reason实测已修)。
+- **用量统计（usage）**：平台给了 `success` token_stat 就用真实值（对 `procedures` 里所有跳累加 `input_count` / `output_count`，不是只取第一跳）。平台不给时（长任务正常收尾的常态）按实测 2.3 字/token 估算，终端 `resp` 日志会标 `usage=…(估算)`。估算的 `prompt_tokens` **只覆盖代理自己发出去的内容**，不含平台侧注入的系统提示与上游会话里已有的历史 —— 平台 `input_count` 实测能差 120 倍（同样 80 字输入：触发知识库路由 4212 token，不触发 35 token），所以别拿它当精确计费依据。
 - **客户端适配**：以 **[DSH](https://github.com/deepseek-ai/deepseek-harness)** 为主，内部含针对 DSH 的元信息剥离（`<ctx>`、`<system-reminder>`、`Time sampled while…`）与首句会话识别；其他客户端（Cherry Studio / ChatBox / Codex CLI / Cline 等）未系统验证。
 - **接口版本**：当前基于 `/v1/qbot/chat/sse`（官方标注 **2026-12-31 下线**），新版 `/adp/v2/chat` 迁移规划中。
 - **采样参数 / 模型选择**：温度、`max_tokens` 与底层模型由平台应用配置决定，请求里的字段会被忽略。

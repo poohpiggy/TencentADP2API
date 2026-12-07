@@ -430,13 +430,22 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
       }
 
       if (event === 'token_stat' && j?.payload?.status_summary === 'success') {
+        // 实测：一整轮里平台会推好几次 token_stat，procedures 里可能有好几跳（先决定调知识库/工具、再出正文）。
+        // 只读 procedures[0] 拿到的是第一跳的 input/output_count，而 total 又取 payload.token_count（各跳之和），
+        // 两边对不上。实测帧：procedures[0]=2011/260、procedures[2]=2334/1452、token_count=6057。
         const p = j.payload;
-        const proc = Array.isArray(p.procedures) ? p.procedures[0] : null;
-        if (proc) {
+        const procs = Array.isArray(p.procedures) ? p.procedures : [];
+        if (procs.length) {
+          let promptTokens = 0;
+          let completionTokens = 0;
+          for (const proc of procs) {
+            promptTokens += proc?.input_count || 0;
+            completionTokens += proc?.output_count || 0;
+          }
           usage = {
-            prompt_tokens: proc.input_count || 0,
-            completion_tokens: proc.output_count || 0,
-            total_tokens: p.token_count || (proc.input_count || 0) + (proc.output_count || 0),
+            prompt_tokens: promptTokens,
+            completion_tokens: completionTokens,
+            total_tokens: p.token_count || promptTokens + completionTokens,
           };
         }
       }
@@ -922,9 +931,9 @@ const server = http.createServer(async (req, res) => {
         ({ finalCalls, finalText } = parseResult(result));
       }
 
-      // 工具调用输出过长被上游中途截断（无 usage、未闭合）时，自动要求模型精简为 6000 字内骨架重试一次，
+      // 工具调用输出过长被上游中途截断（无 usage、无 is_final 收尾帧、未闭合）时，自动要求模型精简为 6000 字内骨架重试一次，
       // 复用已发出的 earlyEmitted header/file_path，让 DSH 无感接续完成任务。
-      const isTruncatedCall = (res, calls) => useTools && !calls.length && !res.usage
+      const isTruncatedCall = (res, calls) => useTools && !calls.length && !res.usage && !res.sawFinal
         && res.text.length > 500 && /<tool[\s_-]?call/i.test(res.text);
       if (isTruncatedCall(result, finalCalls)) {
         const early0 = earlyEmitted[0];
@@ -952,7 +961,6 @@ const server = http.createServer(async (req, res) => {
         ({ finalCalls, finalText } = parseResult(result));
       }
 
-      const usage = result.usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
       // 实测：正常收尾时上游最后一条 reply 帧一定带 is_final=true（可能是 content 为空的收尾帧）；
       // 被平台截断时流直接断掉，最后一条 reply 的 is_final=false 且没有收尾帧。
       // 所以「没有 success token_stat」本身不能判定截断，要看有没有 is_final 收尾帧。
@@ -962,12 +970,27 @@ const server = http.createServer(async (req, res) => {
         log(`⚠ 上游未返回 token_stat，也没有 is_final 收尾帧，正文 ${result.text.length} 字可能被截断，按 finish_reason=length 上报`);
       }
 
+      // 平台长任务正常收尾时不给 success token_stat（实测短/中等任务给、长任务不给），
+      // 这时按实测字/token 比例估算，避免客户端拿到全 0 的 usage。
+      // 输出比例实测 8 次真 token_stat：2.08 / 2.12 / 2.24 / 2.25 / 2.32 / 2.33 / 2.54 / 2.94，
+      // 均值 2.35，取 2.3（误差约 ±20%；代码类内容偏高，实测到过 2.94）。
+      // prompt 只算代理自己发出去的内容：平台 input_count 还会带上平台侧注入的系统提示，
+      // 实测同样 80 字左右的输入，触发知识库路由时 4212 token、不触发时 35 token，差 120 倍，没法用固定基数补。
+      const estimated = !result.usage && result.sawFinal;
+      const usage = result.usage || (estimated
+        ? (() => {
+          const promptTokens = Math.round(((callOpts.fullContent || content).length + (systemToSend ? systemToSend.length : 0)) / 2.3);
+          const completionTokens = Math.round((result.text.length + result.think.length) / 2.3);
+          return { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens };
+        })()
+        : { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 });
+
       // 调试：解析出空结果但上游确有内容时，把原文打出来（ADP_DEBUG=1 才启用）
       if (ENV.ADP_DEBUG && useTools && !finalCalls.length && !finalText && result.text) {
         log(`🔍 解析为空，原文 ${result.text.length} 字: ${JSON.stringify(result.text.slice(0, 500))}`);
       }
 
-      log(`resp text=${result.text.length}字 think=${result.think.length}字 calls=${finalCalls.length} clean=${finalText.length}字 usage=${usage.total_tokens} is_final=${result.sawFinal} system=${systemToSend ? 'sent' : 'skip'}`);
+      log(`resp text=${result.text.length}字 think=${result.think.length}字 calls=${finalCalls.length} clean=${finalText.length}字 usage=${usage.total_tokens}${estimated ? '(估算)' : ''} is_final=${result.sawFinal} system=${systemToSend ? 'sent' : 'skip'}`);
 
       // session 模式跑满 N 轮就主动丢掉会话，下一轮自动灌压缩历史续传（默认关闭）
       if (MODE === 'session' && sessionKey && SESSION_MAX_TURNS > 0) {

@@ -11,6 +11,9 @@
 - **删除**：分段输出（`ADP_SEGMENT_CHARS` / `ADP_MAX_SEGMENTS`）、总结轮（`ADP_SUMMARY_RETRIES`）、自动续写（`ADP_AUTO_CONTINUE` / `ADP_MAX_CONTINUES`）。实测分段在多 Agent 应用上会把正文压短、续段还会撞上限报错
 - **默认值**：`ADP_THINK_RETRIES` 由 `1` 改为 `0` —— 救场重试在真实长任务上从没成功过，只会白烧一整轮（长任务一轮 5～9 分钟）
 - **修复**：`finish_reason=length` 误报 —— 原先「没有 `success` token_stat 就判截断」在长任务上必然误报（平台长任务本来就不给 token_stat）。改为「没有 token_stat **且** 没有 `is_final` 收尾帧」才报 `length`；同时跳过自带 `is_final:true` 的用户消息回显帧，并让空 content 的收尾帧也参与判定。**实测**：正常收尾的长任务（15,438 / 67,578 字、HTML 闭合）改报 `stop`；真截断（7,235 字、HTML 未闭合、最后一条 reply `is_final:false`）仍报 `length`。终端 `resp` 日志新增 `is_final=` 字段便于排查
+- **修复**：`usage` 统计只读 `token_stat.procedures[0]` —— 平台一整轮会推好几次 `token_stat`，`procedures` 里可能有好几跳（先决定调知识库/工具、再出正文），只读第一跳会让 `prompt + completion` 和 `total` 对不上（实测帧：`procedures[0]=2011/260`、`procedures[2]=2334/1452`、`token_count=6057`）。改为对所有 procedure 累加 `input_count` / `output_count`。**实测**：改完后 `4212+1300=5512`、`4249+1770=6019`、`2011+1385=3396` 三轮全部自洽
+- **新增**：正常收尾但平台不给 `success` token_stat 时，按实测字/token 比例估算 `usage`，不再给客户端全 0。**实测**输出比例 8 次真 token_stat 样本：2.08 / 2.12 / 2.24 / 2.25 / 2.32 / 2.33 / 2.54 / 2.94，均值 2.35，系数取 **2.3**（误差约 ±20%，代码类内容偏高）。`prompt_tokens` 只算代理自己发出去的内容 —— 平台 `input_count` 还含平台侧注入的系统提示，实测同样 80 字左右的输入，触发知识库路由时 4212 token、不触发时 35 token，差 120 倍，没有固定基数可补。终端 `resp` 日志的 `usage=` 会标 `(估算)`
+- **改进**：工具调用被截断时的自动精简重试，判定条件加上「没有 `is_final` 收尾帧」，正常收尾的长工具调用不再被误判成截断
 - **删除**：工具提示里的思考刹车（「平台对单次请求有思考时长限制…严禁在思考中草拟完整代码…思考只列 3～5 行简短提纲」）与救场重试提示里的「思考不超过 200 字」。实测多 Agent 应用思考能涨到 11.7 万字，这两句话和实测结论正好相反
 - **文档**：[AppKey 教程](appkey-guide.md) 整体改写为**多 Agent 协作模式**流程 —— 只挂 1 个 Agent、模型选 `DeepSeek-V4.1-Flash-1017（原厂）`（别用 Auto）、温度 `0`、最大输出长度 `128000`、深度思考开、推理强度深度、提示词留空、发布时只勾「API 调用」；配 13 张新截图
 - **文档**：[实测记录](console-config-tests.md) 改为以多 Agent 实测为主 —— 短 / 中等任务正常收尾（`stop` + usage）；长任务正文 1.4～1.6 万字、HTML 闭合（369～524 秒）；记录了 160～240 秒的空帧期（**不是假死**）、`is_final` 收尾信号（平台长任务不给 `success` token_stat）、以及分段输出在新应用上无效

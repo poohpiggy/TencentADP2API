@@ -86,6 +86,8 @@
 | 长：SVG 动画 HTML（`finish_reason` 修复**前**） | 74,209 | **14,646（HTML 闭合）** | 无 token_stat，报 `length`（误报） | 369.1s |
 | **长：同上（`finish_reason` 修复后）** | 115,099 | **15,438（HTML 闭合）** | 无 token_stat，但有 `is_final` 收尾帧 → **`stop`** | 484.7s |
 
+> 表里短 / 中等任务的 `usage` 数值（2452 / 3190）是**修 `procedures` 累加之前**记的，只取了第一跳，可能偏小；修复后的实测见下文 [字数与 token 的换算](#字数与-token-的换算实测)。
+
 **仓库里收录的成品**：[examples/pelican-bicycle.html](examples/pelican-bicycle.html)（单文件、可直接打开，动图见 [img/pelican-bicycle-html.gif](img/pelican-bicycle-html.gif)，静态截图见 [img/pelican-bicycle-html.png](img/pelican-bicycle-html.png)）。就是上表**修复后**那一行的产物，原样收录，只去掉了模型自己加的 Markdown 围栏。
 
 **修复前那次长任务的空帧期约 155 秒**（思考在第 180 秒停在 74,209 字，正文在第 335 秒左右开始）。同一个任务用旧默认配置跑，三条刹车会分别在第 60 秒（思考过 12,000 字）、第 205 秒（思考后 25 秒无有效输出）、第 270 秒（空闲 90 秒）把它掐掉 —— 这次一次都没触发，说明 v1.0.4 的改动确实生效。
@@ -188,12 +190,55 @@
 
 所以「8000 tokens 上限」换算下来大概是 **1.6 万～2 万字**，不同内容（中英混排、代码）比例会浮动，不能当成硬阈值。
 
+### 输出字数 / `completion_tokens`（真 token_stat 样本）
+
+代理在平台不给 `success` token_stat 时要自己估 `usage`，系数取自下面 8 次**真** token_stat（不是代理自己的估算）：
+
+| 输出字数（正文 + 思考） | `completion_tokens` | 字/token | 内容 |
+|---|---|---|---|
+| 1,128 | 533 | 2.12 | 散文 |
+| 1,130 | 505 | 2.24 | 散文 |
+| 2,926 | 1,300 | 2.25 | 散文 |
+| 3,515 | 1,385 | 2.54 | 散文 |
+| 3,594 | 1,727 | 2.08 | 散文 |
+| 4,100 | 1,770 | 2.32 | 散文 |
+| 3,447 | 1,481 | 2.33 | 散文 |
+| 11,950 | 4,060 | **2.94** | 代码（HTML） |
+
+均值 **2.35**，区间 2.08～2.94，代理取 **2.3**，误差约 ±20%。代码类内容偏高，只测到 1 次。
+
+> ⚠️ 早前「35096 字 → 15953 token = 2.2」那条**不能用**：那一轮代理日志标的是 `usage=…(估算)`，等于拿自己的估算验证自己的系数，循环论证。已从依据里剔除。
+
+### `usage` 只读第一跳的问题（已修）
+
+平台一整轮会推好几次 `token_stat`，`payload.procedures` 里可能有好几跳 —— 先决定调知识库/工具，再出正文。抓到的原始帧：
+
+```
+procedures[0]  thinking_model  input=2011  output=260   count=2271   ← 第一跳：决定调知识库
+procedures[1]  tool_call       input=0     output=0     count=0
+procedures[2]  thinking_model  input=2334  output=1452  count=3786   ← 真正出正文的那一跳
+payload.token_count = 6057  (= 2271 + 3786)
+```
+
+代理原先只读 `procedures[0]`，于是报 `prompt=2011 / completion=260`，`total` 却取 `token_count=6057` —— 两边对不上。改成对所有 procedure 累加后，三轮实测全部自洽：`4212+1300=5512`、`4249+1770=6019`、`2011+1385=3396`。
+
+### `prompt_tokens` 没法估
+
+平台 `input_count` 里含平台侧注入的系统提示。同样 80 字左右的输入：
+
+| 场景 | `prompt_tokens` |
+|---|---|
+| 触发知识库路由（多跳） | 4,212 |
+| 不触发（单跳） | 35 |
+
+差 120 倍，没有固定基数可补。所以代理估算的 `prompt_tokens` **只覆盖代理自己发出去的内容**，别当精确计费依据。
+
 ---
 
 ## 怎么复现
 
 - **直连**：直接打 `/v1/qbot/chat/sse`，观察三件事——有没有 `success` 的 `token_stat`、正文累计字数、思考累计字数。注意 `session_id` 必须非空，空字符串会直接返回 `400 请求参数错误`。
-- **走代理**：看终端 `resp text=… think=… usage=…` 这行；`usage=0` 基本就等于没正常收尾。
+- **走代理**：看终端 `resp text=… think=… usage=…` 这行。`usage=0` 且 `is_final=false` 才是没正常收尾；长任务正常收尾时平台不给 `success` token_stat，代理会按实测字/token 比例估算，终端会标 `usage=…(估算)`。
 - **探针的停滞判定必须比代理的阈值长**：探针自己判「N 秒无增长就收尾」时，N 要 ≥ 代理的 `ADP_IDLE_MS` / `ADP_MAX_TURN_MS`，否则会把还在空帧期的任务提前砍掉（上面那次「未定论」就是这么来的）。
 - 换配置后建议**至少跑两次**再下结论，单次跑通不代表稳定。
 
