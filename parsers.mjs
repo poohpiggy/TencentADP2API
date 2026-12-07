@@ -346,8 +346,61 @@ function extractPseudoCalls(text, allowed) {
   return calls;
 }
 
+const WRAP_KEYS = ['arguments', 'args', 'params', 'parameters', 'input'];
+
+function matchBrace(text, start) {
+  let depth = 0, inStr = false, esc = false;
+  for (let j = start; j < text.length; j++) {
+    const ch = text[j];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') { inStr = true; continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}') { depth--; if (depth === 0) return j + 1; }
+  }
+  return -1;
+}
+
+/** 裸参数对象若被 {"name":"工具名","arguments":{...}} 外壳包着，返回外壳的起止区间；
+ *  否则调用方只剔掉内层，正文里会残留 {"name":"write","arguments":} 这种断壳。 */
+function enclosingShell(text, innerStart, innerEnd, toolName, names) {
+  let p = innerStart - 1;
+  while (p >= 0 && /\s/.test(text[p])) p--;
+  if (p < 0 || text[p] !== ':') return null;
+  p--;
+  while (p >= 0 && /\s/.test(text[p])) p--;
+  if (p < 0 || text[p] !== '"') return null;
+  const keyEnd = p;
+  let q = p - 1;
+  while (q >= 0 && /[A-Za-z_]/.test(text[q])) q--;
+  if (q < 0 || text[q] !== '"') return null;
+  if (!WRAP_KEYS.includes(text.slice(q + 1, keyEnd))) return null;
+
+  let b = q - 1;
+  while (b >= 0 && text[b] !== '{') {
+    if (text[b] === '}') return null;
+    b--;
+  }
+  if (b < 0) return null;
+
+  const head = text.slice(b + 1, q);
+  if (head.includes('{') || head.includes('}')) return null;
+  const nameKey = new RegExp(`"(?:name|tool)"\\s*:\\s*"([^"]*)"`);
+  const outerName = nameKey.exec(head)?.[1];
+  if (outerName === undefined) return null;
+  if (outerName !== toolName && !names.has(outerName)) return null;
+
+  const end = matchBrace(text, b);
+  return end < 0 ? null : [b, end];
+}
+
 function extractBareJsonArgs(text, tools) {
   const defs = (tools || []).map((t) => t.function || t).filter((f) => f?.name);
+  const names = new Set(defs.map((f) => f.name));
   const out = [];
   for (let i = 0; i < text.length; i++) {
     if (text[i] !== '{') continue;
@@ -373,20 +426,99 @@ function extractBareJsonArgs(text, tools) {
       if (!required.length) continue;
       if (!required.every((k) => keys.includes(k))) continue;
       if (!keys.every((k) => k in props)) continue;   // 有陌生键就不认，避免误判
+      let spanStart = i, spanEnd = j + 1;
+      for (let lv = 0; lv < 3; lv++) {
+        const ext = enclosingShell(text, spanStart, spanEnd, f.name, names);
+        if (!ext) break;
+        [spanStart, spanEnd] = ext;
+      }
       out.push({
         id: 'call_' + crypto.randomBytes(8).toString('hex'),
         type: 'function',
         function: { name: f.name, arguments: JSON.stringify(obj) },
-        _span: [i, j + 1],
+        _span: [spanStart, spanEnd],
       });
-      i = j;
+      i = spanEnd - 1;
       break;
     }
   }
   return out;
 }
 
-function extractCalls(text, tools) {
+
+/** 找出文本里所有最外层配平的 {...} 区间（跳过字符串里的花括号） */
+function findJsonSpans(text) {
+  const spans = [];
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== '{') continue;
+    let depth = 0, inStr = false, esc = false, end = -1;
+    for (let j = i; j < text.length; j++) {
+      const ch = text[j];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') { inStr = true; continue; }
+      if (ch === '{') depth++;
+      else if (ch === '}') { depth--; if (depth === 0) { end = j + 1; break; } }
+    }
+    if (end < 0) break;
+    spans.push([i, end]);
+    i = end - 1;
+  }
+  return spans;
+}
+
+/** 退化的工具调用空壳：name 命中工具表，但有效参数里一个声明过的参数名都没有。
+ *  典型形态 {"name":"edit","arguments":{"name":"edit","arguments":{}}} —— 参数里又套了一层壳。 */
+function isDegenerateShell(obj, byName) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  const name = obj.name ?? obj.tool;
+  if (typeof name !== 'string' || !byName.has(name)) return false;
+  const props = byName.get(name).parameters?.properties || {};
+
+  let inner = obj;
+  for (const wk of WRAP_KEYS) {
+    if (!(wk in obj)) continue;
+    const v = obj[wk];
+    if (typeof v === 'string') {
+      try { inner = JSON.parse(v); } catch { return false; }
+    } else {
+      inner = v;
+    }
+    break;
+  }
+  if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return false;
+  return !Object.keys(inner).some((k) => k in props);
+}
+
+/** 把退化空壳从正文里剥掉，返回 { text, count } */
+function stripDegenerateShells(text, tools) {
+  const src = String(text || '');
+  const byName = new Map((tools || []).map((t) => t.function || t).filter((f) => f?.name).map((f) => [f.name, f]));
+  if (!byName.size) return { text: src, count: 0 };
+
+  let out = '';
+  let count = 0;
+  let cursor = 0;
+  for (const [s, e] of findJsonSpans(src)) {
+    if (s < cursor) continue;
+    let obj;
+    try { obj = JSON.parse(src.slice(s, e)); } catch { continue; }
+    if (!isDegenerateShell(obj, byName)) continue;
+    out += src.slice(cursor, s);
+    cursor = e;
+    count++;
+  }
+  if (!count) return { text: src, count: 0 };
+
+  out += src.slice(cursor);
+  return { text: out.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim(), count };
+}
+
+function extractCallsRaw(text, tools) {
   const allowed = new Set((tools || []).map((t) => (t.function || t)?.name).filter(Boolean));
   const defs = (tools || []).map((t) => t.function || t).filter((f) => f?.name);
   const calls = [];
@@ -567,6 +699,12 @@ function extractCalls(text, tools) {
   return { calls, clean: scrubMarkup(clean) };
 }
 
+function extractCalls(text, tools) {
+  const r = extractCallsRaw(text, tools);
+  // 空壳可能被 <toolcall> 吃掉（不会漏进正文），所以计数要扫原文
+  return { ...r, clean: stripDegenerateShells(r.clean, tools).text, shells: stripDegenerateShells(text, tools).count };
+}
+
 export {
   sanitizeArg,
   scrubMarkup,
@@ -576,4 +714,5 @@ export {
   extractPseudoCalls,
   extractBareJsonArgs,
   extractCalls,
+  stripDegenerateShells,
 };

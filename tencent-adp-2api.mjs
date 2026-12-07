@@ -16,7 +16,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import {
-  extractCalls, filterUsableCalls, scrubMarkup,
+  extractCalls, filterUsableCalls, scrubMarkup, stripDegenerateShells,
 } from './parsers.mjs';
 
 // 自动读取同目录配置文件（按优先级取第一个存在的；不覆盖已有的系统环境变量）
@@ -920,7 +920,7 @@ const server = http.createServer(async (req, res) => {
             finalCalls = filterUsableCalls(loose, tools);
           }
         }
-        return { finalCalls, finalText: useTools ? parsed.clean : res.text };
+        return { finalCalls, finalText: useTools ? parsed.clean : res.text, shells: useTools ? (parsed.shells || 0) : 0 };
       };
 
       const callOpts = {
@@ -954,20 +954,27 @@ const server = http.createServer(async (req, res) => {
       };
 
       let result = await chatWithGate(callOpts);
-      let { finalCalls, finalText } = parseResult(result);
+      let { finalCalls, finalText, shells } = parseResult(result);
 
       // 模型偶发吐出空的 DSML/toolcall 外壳（没有任何有效参数），未向客户端发过正文/header 前自动重试一次
-      if (useTools && !finalCalls.length && !finalText && !sentText && !earlyEmitted.length && /DSML|tool[\s_-]?call|invoke\s+name/i.test(result.text)) {
-        log(`⚠ 模型输出了空/残缺工具调用标记（${result.text.length} 字），自动重试一次`);
+      // 退化空壳（{"name":"edit","arguments":{"name":"edit","arguments":{}}}）同理：既不是有效调用，剥掉后如果这一轮啥也没产出就重试
+      const shellRetry = useTools && shells > 0;
+      const markRetry = useTools && !finalText && /DSML|tool[\s_-]?call|invoke\s+name/i.test(result.text);
+      if (!finalCalls.length && !sentText && !earlyEmitted.length && (shellRetry || markRetry)) {
+        log(shellRetry
+          ? `⚠ 模型输出了 ${shells} 个退化的工具调用空壳（参数里又套了一层 name/arguments，没有真实参数），自动重试一次`
+          : `⚠ 模型输出了空/残缺工具调用标记（${result.text.length} 字），自动重试一次`);
         pendingText = '';
         nextHoldLog = 2000;
         const base = callOpts.fullContent || content;
         result = await chatWithGate({
           ...callOpts,
-          content: `${base}\n\n[系统提示：上一轮你输出了残缺或空的工具调用标记（如空的 DSML），没有提供任何参数。请严格使用 <toolcall>{"name":"工具名","arguments":{"参数名":"参数值"}}</toolcall> 格式重新输出完整参数，不要留空！]`,
+          content: shellRetry
+            ? `${base}\n\n[系统提示：上一轮你输出的工具调用是空壳 —— arguments 里又套了一层 {"name":...,"arguments":...}，里面没有任何真实参数。请严格使用 <toolcall>{"name":"工具名","arguments":{"参数名":"参数值"}}</toolcall> 格式重新输出完整参数，arguments 里直接写工具真正声明的参数名，不要再套一层，也不要留空！]`
+            : `${base}\n\n[系统提示：上一轮你输出了残缺或空的工具调用标记（如空的 DSML），没有提供任何参数。请严格使用 <toolcall>{"name":"工具名","arguments":{"参数名":"参数值"}}</toolcall> 格式重新输出完整参数，不要留空！]`,
           freshSession: true,
         });
-        ({ finalCalls, finalText } = parseResult(result));
+        ({ finalCalls, finalText, shells } = parseResult(result));
       }
 
       // 工具调用输出过长被上游中途截断（无 usage、无 is_final 收尾帧、未闭合）时，自动要求模型精简为 6000 字内骨架重试一次，
@@ -997,7 +1004,7 @@ const server = http.createServer(async (req, res) => {
             }
           },
         });
-        ({ finalCalls, finalText } = parseResult(result));
+        ({ finalCalls, finalText, shells } = parseResult(result));
       }
 
       // 实测：正常收尾时上游最后一条 reply 帧一定带 is_final=true（可能是 content 为空的收尾帧）；
@@ -1101,7 +1108,9 @@ const server = http.createServer(async (req, res) => {
         if (hasMark) {
           log(`⚠ 尾巴里还有标记但没解析出调用，已丢弃（${pendingText.length} 字）: ${JSON.stringify(pendingText.slice(0, 200))}`);
         } else {
-          const tail = scrubMarkup(pendingText);
+          // 尾巴是原始扣住文本，不走 finalText，所以退化空壳要在这里再剥一次
+          const { text: tail, count } = stripDegenerateShells(scrubMarkup(pendingText), tools);
+          if (count) log(`⚠ 尾巴里有 ${count} 个退化的工具调用空壳，已剥掉`);
           if (tail) res.write(`data: ${JSON.stringify(mk({ content: tail }))}\n\n`);
         }
       }
