@@ -7,7 +7,7 @@
 - **新增**：**单端口多模型中转** —— `config.txt` 新增 `[models]` 配置段（`模型名=128位AppKey`，单模型写一行即可，多模型按行添加；也支持环境变量 `ADP_MODELS` 与旧版 `ADP_APPKEY` 向后兼容）。`/v1/models` 返回全部已配模型，`/v1/chat/completions` 按请求 `model` 自动路由到对应 `AppKey`，[启动.cmd](../启动.cmd) 与 [config.example](../config.example) 同步更新
 - **改进**：**按 `AppKey` 独立隔离并发门禁与 `460011` 退避冷却**，不同应用之间互不阻塞；`session` 会话键纳入模型名并记录对话当前模型，在同一对话中途切换模型时失效旧模型绑定、通过 `flattenCompact` 压缩前文历史（含未完成工具结果）并无缝续传给新模型（来回切换也不丢中间轮）
 - **修复**：`quotedTailEnd` / `findLeftoverMark` 在流式末尾同一行出现多段单反引号行内代码时的奇偶配对翻转缺陷（之前曾导致 `MiniMax-M4` 解释协议时尾部 `228` 字被误丢）
-- **修复**：空头行动预告正则（`PROMISE_HEAD_CH` / `PROMISE_START_RE`）扩展覆盖「正在（为您/帮您）把/将…写入/保存/生成…」类句型（如 `MiniMax-M4` 偶发 `正在把内容写入 hello.txt，请稍候。`），并排除「正在运行的是…」正常陈述句
+- **修复**：强化空头行动预告防护，解决 `MiniMax-M4` 偶发连续两轮只吐预告停机（首轮预告触发重试后仍吐「正在确认工作目录与本机环境…」却不附 `<toolcall>`）：收紧 `buildToolBlock()` 要求 `final_response` 直接以 `<toolcall>` 开头（禁写前置开场白）；将 `ADP_PROMISE_RETRIES` 默认由 `1` 提高到 `2`（同步更新 [config.example](../config.example) 与 [配置说明](config-and-faq.md)），修复重试前把 `holdingPromiseDone` 置真导致第 1 次重试泄露正文并卡死后续重试的缺陷，重试时在 `systemRole` 与 `content` 同步加压并列出可用工具名；扩充 `PROMISE_START_RE` / `PROMISE_PREFIX_RE` 与 `takeSafe()` 200 字暂扣覆盖「我正在… / 下面我将… / 正在使用/通过/调用…」（排除「正在运行/执行/处理/使用/查看的…」等正常陈述）
 - **文档**：[控制台模型配置实测记录](console-config-tests.md) 新增 **`MiniMax-M4` / `DeepSeek-V4.1-Flash` / `Kimi` / `智谱 GLM-5.4`** 四模型横向实测与选型建议；[README](../README.md)、[AppKey 教程](appkey-guide.md)、[配置说明](config-and-faq.md) 与 [工具调用桥接与平台说明](tool-calling.md) 同步更新为 `[models]` 配置写法
 
 ### v1.0.4
