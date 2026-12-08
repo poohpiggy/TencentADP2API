@@ -39,8 +39,8 @@ COPY_MODE=session
 # ADP_MAX_TURN_MS=1800000
 # 思考完没出正文时自动救场重试的次数（默认 0 关闭；实测长任务上重试从没成功过）
 # ADP_THINK_RETRIES=0
-# 工具模式下只输出行动预告而漏附 <toolcall> 时的自动重试次数（默认 1；0 = 关闭）
-# ADP_PROMISE_RETRIES=1
+# 工具模式下只输出行动预告而漏附 <toolcall> 时的自动重试次数（默认 2；0 = 关闭）
+# ADP_PROMISE_RETRIES=2
 # 救场重试时附带的思考草稿长度（默认 2500）
 # ADP_DRAFT_CHARS=2500
 # session 模式跑满 N 轮后主动换新会话并灌压缩历史（默认 0 关闭）
