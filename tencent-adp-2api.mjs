@@ -579,9 +579,14 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
       lastActivityAt = Date.now();
 
       if (event === 'error') {
-        const errCode = j?.error?.code ?? j?.payload?.code ?? '';
-        const errMsg = j?.error?.message || j?.payload?.message || JSON.stringify(j).slice(0, 200);
+        const errSrc = j?.payload?.error || j?.error || j?.payload || j || {};
+        const errCode = errSrc.code ?? j?.error?.code ?? j?.payload?.code ?? '';
+        let errMsg = errSrc.message || j?.error?.message || j?.payload?.message || JSON.stringify(j).slice(0, 200);
+        if (String(errCode) === '460502') {
+          errMsg = `触发腾讯 ADP 平台内容安全审核（${String(errMsg).trim()}），请调整提示词或素材中可能敏感的描述后重试`;
+        }
         const err = new Error(errCode ? `${errCode} ${errMsg}` : errMsg);
+        if (errCode !== '') err.upstreamCode = String(errCode);
         if (isRateLimitText(errCode, errMsg)) {
           err.isRateLimit = true;
           err.code = errCode || '460011';
@@ -925,6 +930,16 @@ const server = http.createServer(async (req, res) => {
       if (activeConvo.size > MAX_SESSIONS) activeConvo.delete(activeConvo.keys().next().value);
 
       const hasPriorTurns = nonSystem.some((m) => m?.role === 'assistant' || m?.role === 'tool');
+      if (!hasPriorTurns) {
+        // 新对话首轮丢掉同开头留下的旧会话绑定，防止重新开聊相同提示词时继承上一盘的上下文
+        const hadOld = sessions.delete(sessionKey);
+        sessionTurns.delete(sessionKey);
+        if (prevConvo && prevConvo.sessionKey !== sessionKey) {
+          sessions.delete(prevConvo.sessionKey);
+          sessionTurns.delete(prevConvo.sessionKey);
+        }
+        if (hadOld) log(`↺ 检测到新对话首轮（${reqModel}），已重置同开头旧会话绑定`);
+      }
       if (!sessions.has(sessionKey) && hasPriorTurns) {
         // 代理重启、会话被淘汰或对话中途切换模型：首轮自动灌入紧凑历史续接上下文
         let seeded = flattenCompact(nonSystem);
@@ -1346,6 +1361,10 @@ const server = http.createServer(async (req, res) => {
       // 不能悄悄发空 stop 或残缺工具调用，直接按上游断流报错以便客户端重试或提示用户。
       const truncatedToolCall = isTruncatedCall(result, finalCalls);
       if ((!result.text && !finalCalls.length && !result.usage) || truncatedToolCall) {
+        if (MODE === 'session' && sessionKey) {
+          sessions.delete(sessionKey);
+          sessionTurns.delete(sessionKey);
+        }
         const msg = truncatedToolCall
           ? `上游在工具调用输出到 ${result.text.length} 字时被平台截断（未闭合，无 usage），建议让模型先写骨架再分次 edit 补充`
           : result.think
@@ -1456,10 +1475,14 @@ const server = http.createServer(async (req, res) => {
       return res.end();
     } catch (e) {
       if (e.name === 'AbortError' || ac.signal.aborted) return;
+      if (MODE === 'session' && sessionKey) {
+        sessions.delete(sessionKey);
+        sessionTurns.delete(sessionKey);
+      }
       log('chat error:', e.message);
       const errObj = e?.isRateLimit
         ? { message: e.message, type: 'rate_limit_error', code: String(e.code || '460011') }
-        : { message: e.message, type: 'upstream_error', code: 'upstream_error' };
+        : { message: e.message, type: 'upstream_error', code: String(e?.upstreamCode || 'upstream_error') };
       if (stream) {
         res.write(`data: ${JSON.stringify({ error: errObj })}\n\n`);
         res.write('data: [DONE]\n\n');
