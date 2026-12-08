@@ -2,6 +2,14 @@
 
 > v1.0.3 里带「实测」字样的条目，数据都来自**旧的单 Agent 对话模式应用**。当前推荐的多 Agent 应用实测见 [控制台模型配置实测记录](console-config-tests.md)。
 
+### v1.0.5
+
+- **新增**：**单端口多模型中转** —— `config.txt` 新增 `[models]` 配置段（`模型名=128位AppKey`，单模型写一行即可，多模型按行添加；也支持环境变量 `ADP_MODELS` 与旧版 `ADP_APPKEY` 向后兼容）。`/v1/models` 返回全部已配模型，`/v1/chat/completions` 按请求 `model` 自动路由到对应 `AppKey`，[启动.cmd](../启动.cmd) 与 [config.example](../config.example) 同步更新
+- **改进**：**按 `AppKey` 独立隔离并发门禁与 `460011` 退避冷却**，不同应用之间互不阻塞；`session` 会话键纳入模型名并记录对话当前模型，在同一对话中途切换模型时失效旧模型绑定、通过 `flattenCompact` 压缩前文历史（含未完成工具结果）并无缝续传给新模型（来回切换也不丢中间轮）
+- **修复**：`quotedTailEnd` / `findLeftoverMark` 在流式末尾同一行出现多段单反引号行内代码时的奇偶配对翻转缺陷（之前曾导致 `MiniMax-M4` 解释协议时尾部 `228` 字被误丢）
+- **修复**：空头行动预告正则（`PROMISE_HEAD_CH` / `PROMISE_START_RE`）扩展覆盖「正在（为您/帮您）把/将…写入/保存/生成…」类句型（如 `MiniMax-M4` 偶发 `正在把内容写入 hello.txt，请稍候。`），并排除「正在运行的是…」正常陈述句
+- **文档**：[控制台模型配置实测记录](console-config-tests.md) 新增 **`MiniMax-M4` / `DeepSeek-V4.1-Flash` / `Kimi` / `智谱 GLM-5.4`** 四模型横向实测与选型建议；[README](../README.md)、[AppKey 教程](appkey-guide.md)、[配置说明](config-and-faq.md) 与 [工具调用桥接与平台说明](tool-calling.md) 同步更新为 `[models]` 配置写法
+
 ### v1.0.4
 
 **破坏性改动：删掉了为旧单 Agent 应用设计的全部「刹车」**（多 Agent 应用跑长任务时它们必然误杀）

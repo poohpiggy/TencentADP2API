@@ -4,28 +4,43 @@
 
 在 `config.txt`（也支持 `config.ini` / `config.cfg` / `.env`）里修改，或通过系统环境变量传入（系统环境变量优先级更高）：
 
+### 1. 模型与 AppKey（`[models]` 段）
+
+```ini
+[models]
+deepseek-flash=你的128位AppKey
+# minimax-m4=你的MiniMax应用AppKey
+# kimi=你的Kimi应用AppKey
+```
+
+- 在 `[models]` 下面一行写一个 `模型名=AppKey`：只用一个模型写一行即可；挂多个模型后 `/v1/models` 会把全部模型列给客户端，按请求 `model` 路由到对应 `AppKey`（像中转站一样单端口切换）。
+- 每个 `AppKey` 的**并发门禁（`ADP_MAX_CONCURRENT` / `460011` 冷却）相互独立**；在 `session` 模式下中途切换模型时，代理会自动用 `flattenCompact` 压缩前文历史并无缝续传给新模型（并失效旧模型绑定，来回切换也不丢中间轮）。
+- 纯环境变量可传 `ADP_MODELS=name1=key1,name2=key2`；旧版 `ADP_APPKEY=` + `ADP_MODEL=` 仍向后兼容。
+
+### 2. 其余全局参数
+
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `ADP_APPKEY` | 必填 | 应用密钥。没填会直接拒绝启动 |
+| `ADP_MODELS` | 空 | 环境变量形式的多模型映射（`m1=k1,m2=k2`），优先级高于配置文件 `[models]` |
 | `PORT` | `8848` | 监听端口 |
 | `HOST` | `127.0.0.1` | 改 `0.0.0.0` 可局域网访问 |
 | `PROXY_KEY` | 空 | 设了之后客户端要带 `Authorization: Bearer <值>` |
-| `ADP_MODEL` | `deepseek-flash` | 客户端里显示的模型名 |
+| `ADP_MODEL` | `deepseek-flash` | 请求未传 `model`（或仅单 `ADP_APPKEY` 兼容模式）时使用的默认模型名；若不在 `[models]` 里则取第一行 |
 | `COPY_MODE` | `stateless`（`config.example` 默认 `session`） | `session` = 服务端记上下文；`stateless` = 每轮重发历史 |
 | `NODE` | `node` | `启动.cmd` 使用的 Node.js 路径（未加 PATH 时可填 `node.exe` 完整路径） |
 | `ADP_MAX_SESSIONS` | `500` | `session` 模式下最多记多少个会话，超了按 LRU 淘汰最早的 |
 | `ADP_IDLE_MS` | `90000` | 上游多少毫秒**一帧都不推**就判定断流并收尾（空帧期上游一直在推帧，不受影响） |
 | `ADP_MAX_TURN_MS` | `1800000` | 单轮总时长上限（毫秒），防止上游只发心跳永远不断 |
 | `ADP_THINK_RETRIES` | `0` | 思考完没出正文时自动附带思考草稿重试的次数（实测长任务上从没成功过，默认关闭） |
-| `ADP_PROMISE_RETRIES` | `1` | 工具模式下模型只输出「我先确认/查看/开始搭建…」空头预告而漏附 `<toolcall>` 时的自动重试次数（`0` = 关闭） |
+| `ADP_PROMISE_RETRIES` | `1` | 工具模式下模型只输出「我先确认/查看/开始搭建 / 正在把内容写入…」空头预告而漏附 `<toolcall>` 时的自动重试次数（`0` = 关闭） |
 | `ADP_DRAFT_CHARS` | `2500` | 救场重试时附带的「思考草稿」长度 |
 | `ADP_SESSION_MAX_TURNS` | `0` | `session` 模式跑满 N 轮后主动丢掉会话，下一轮自动灌压缩历史续传（`0` = 关闭） |
 | `ADP_CHUNK_CHARS` | `6000` | 工具调用被平台截断后，自动精简重试时要求的单次字数（上限按 4/3 算，默认即 6000～8000）。不再参与工具提示 |
 | `ADP_THROTTLE` | `5` | 上游分片节流（毫秒），调大更省流量、更不流畅 |
-| `ADP_MAX_CONCURRENT` | `3` | 上游同时在途请求上限（防 `460011`；`0` 表示不限制） |
-| `ADP_MIN_INTERVAL_MS` | `350` | 发往上游请求的最小启动间隔（毫秒），用于平滑突发并发 |
+| `ADP_MAX_CONCURRENT` | `3` | 单个 `AppKey` 的上游同时在途请求上限（防 `460011`；`0` 表示不限制） |
+| `ADP_MIN_INTERVAL_MS` | `350` | 单个 `AppKey` 发往上游请求的最小启动间隔（毫秒），用于平滑突发并发 |
 | `ADP_MAX_RETRIES` | `4` | 未吐首字前遇到 `460011` / `429` 时的最大自动退避重试次数 |
-| `ADP_RETRY_BASE_MS` | `2500` | 触发限流后的全局冷却基础时长（毫秒，连续触发时指数退避） |
+| `ADP_RETRY_BASE_MS` | `2500` | 触发限流后的冷却基础时长（毫秒，连续触发时按该 `AppKey` 指数退避） |
 | `ADP_SSE_URL` | 平台默认地址 | 换接口地址时用，一般不用改 |
 | `ADP_VISITOR_BIZ_ID` | `dsh` | 上游请求体的访客标识，控制台「用户」列显示的就是它。原先写死成 `copy`，所有会话在控制台里都归到同一个用户名下 |
 
@@ -37,9 +52,10 @@
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
+| `未配置模型 "xxx"` | 请求里的 `model` 不在 `[models]` 列表内 | 在 `config.txt` 的 `[models]` 下补上 `xxx=AppKey` 或在客户端改选列表里已有的模型名 |
 | `4505004 应用密钥无效` | 密钥错 / 应用没发布 | 重新复制 128 位 AppKey；确认已发布 |
 | `上游思考 XXXX 字后被平台断流` / `0 正文` | 平台在思考结束后把流掐了（无 usage）；也可能是单轮上下文过大 | 发「继续」或精简上下文重试；想自动救场可开 `ADP_THINK_RETRIES=1`（实测长任务上没成功过） |
-| `460011 超出并发数限制` / `429` | 突发请求触发上游限流 | 代理已内置并发控制与重试；仍触发可调大 `ADP_MIN_INTERVAL_MS` 或降低 `ADP_MAX_CONCURRENT` |
+| `460011 超出并发数限制` / `429` | 突发请求触发对应应用限流 | 代理已按 `AppKey` 内置并发控制与重试（不拖累其他模型）；仍触发可调大 `ADP_MIN_INTERVAL_MS` 或降低 `ADP_MAX_CONCURRENT` |
 | 回复里出现 `< \|\|DSML \|\|` 等标记 | 模型发明了新写法 | 提 issue 并附上原文 |
 | “工具没有返回结果”、反复重试 | 工具结果没回传 | 更新到最新版本 |
 | 首句回“请告诉我需要完成的任务” | 客户端注入的元信息被当成提问 | 更新到最新版本 |
@@ -49,8 +65,8 @@
 终端日志每次请求都会打印 `req` / `resp`：
 
 ```
-req content=… system=… tools=33 useTools=true stream=true ctx=session
-resp text=… think=… calls=1 clean=0字 usage=1234 is_final=true system=sent
+req model=minimax-m4 content=… system=… tools=33 useTools=true stream=true ctx=session
+resp model=minimax-m4 text=… think=… calls=1 clean=0字 usage=1234 is_final=true system=sent
 ```
 
 `usage` 带 `(估算)` 后缀说明平台没给 `success` token_stat，是代理按 2.3 字/token 估的；`is_final=false` 且 `usage=0` 才是没正常收尾。

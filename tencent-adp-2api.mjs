@@ -20,27 +20,40 @@ import {
 } from './parsers.mjs';
 
 // 自动读取同目录配置文件（按优先级取第一个存在的；不覆盖已有的系统环境变量）
+const envHadAppKey = 'ADP_APPKEY' in process.env;
+const envHadModels = 'ADP_MODELS' in process.env;
+let legacySingleMode = false;
+const cfgModels = new Map();
+const GLOBAL_CFG_KEY_RE = /^(?:PORT|HOST|PROXY_KEY|NODE|COPY_MODE|ADP_[A-Z0-9_]+)$/i;
 for (const cfgName of ['config.txt', 'config.ini', 'config.cfg', '.env']) {
   const cfgUrl = new URL(cfgName, import.meta.url);
   if (!fs.existsSync(cfgUrl)) continue;
   try {
     const raw = fs.readFileSync(cfgUrl, 'utf8').replace(/^\uFEFF/, '');
+    let section = '';
     for (const line of raw.split(/\r?\n/)) {
       const t = line.trim();
-      if (!t || t.startsWith('#') || t.startsWith(';') || t.startsWith('[')) continue;
+      if (!t || t.startsWith('#') || t.startsWith(';')) continue;
+      const sec = t.match(/^\[([^\]]+)\]$/);
+      if (sec) { section = sec[1].trim().toLowerCase(); continue; }
       const eq = t.indexOf('=');
       if (eq <= 0) continue;
       const k = t.slice(0, eq).trim();
       let v = t.slice(eq + 1).trim();
       if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
-      if (k && !(k in process.env)) process.env[k] = v;
+      if (!k) continue;
+      // [models] 下如果混写或紧跟着 PORT / COPY_MODE / ADP_* 等全局配置键，仍按环境变量处理，不当成模型名
+      if ((section === 'models' || section === 'model') && !GLOBAL_CFG_KEY_RE.test(k)) {
+        if (v) cfgModels.set(k, v);
+      } else if (!(k in process.env)) {
+        process.env[k] = v;
+      }
     }
   } catch { /* 读取失败时忽略 */ }
   break;
 }
 
 const ENV = process.env;
-const APPKEY = ENV.ADP_APPKEY || '';
 const SSE_URL = ENV.ADP_SSE_URL || 'https://wss.lke.cloud.tencent.com/v1/qbot/chat/sse';
 const PORT = Number(ENV.PORT || 8848);
 const HOST = ENV.HOST || '127.0.0.1';
@@ -50,6 +63,53 @@ const THROTTLE = Number(ENV.ADP_THROTTLE || 5);
 const MODE = (ENV.COPY_MODE || 'stateless').toLowerCase();
 // 上游请求体里的访客标识，控制台「用户」列显示的就是它
 const VISITOR_BIZ_ID = ENV.ADP_VISITOR_BIZ_ID || 'dsh';
+
+// 模型路由表（modelName -> AppKey）：
+// 优先读配置文件 [models] 段（单模型写一行、多模型写多行）；兼容环境变量 ADP_MODELS 与旧版单 Key（ADP_APPKEY）
+const modelMap = new Map();
+if (envHadAppKey && ENV.ADP_APPKEY && !ENV.ADP_MODELS) {
+  modelMap.set(MODEL_NAME, ENV.ADP_APPKEY);
+  legacySingleMode = true;
+} else {
+  if (!(envHadModels && ENV.ADP_MODELS)) {
+    for (const [k, v] of cfgModels) modelMap.set(k, v);
+  }
+  if (ENV.ADP_MODELS) {
+    for (const part of String(ENV.ADP_MODELS).split(/[,;\n]+/)) {
+      const s = part.trim();
+      if (!s) continue;
+      const sep = s.search(/[=:]/);
+      if (sep <= 0) continue;
+      const name = s.slice(0, sep).trim();
+      let key = s.slice(sep + 1).trim();
+      if ((key.startsWith('"') && key.endsWith('"')) || (key.startsWith("'") && key.endsWith("'"))) key = key.slice(1, -1);
+      if (name && key) modelMap.set(name, key);
+    }
+  }
+  if (!modelMap.size && ENV.ADP_APPKEY) {
+    modelMap.set(MODEL_NAME, ENV.ADP_APPKEY);
+    legacySingleMode = true;
+  }
+}
+
+const defaultModel = modelMap.has(MODEL_NAME) ? MODEL_NAME : (modelMap.keys().next().value || MODEL_NAME);
+function resolveModel(requested) {
+  const req = String(requested || '').trim();
+  if (!req) {
+    const key = modelMap.get(defaultModel);
+    return key ? { model: defaultModel, key } : null;
+  }
+  if (modelMap.has(req)) return { model: req, key: modelMap.get(req) };
+  const lower = req.toLowerCase();
+  for (const [name, key] of modelMap) {
+    if (name.toLowerCase() === lower) return { model: name, key };
+  }
+  if (legacySingleMode) {
+    const key = modelMap.get(defaultModel);
+    return key ? { model: defaultModel, key } : null;
+  }
+  return null;
+}
 
 const MAX_SESSIONS = Number(ENV.ADP_MAX_SESSIONS || 500);
 const MAX_CONCURRENT = Number(ENV.ADP_MAX_CONCURRENT ?? 3);
@@ -65,51 +125,57 @@ const DRAFT_CHARS = Number(ENV.ADP_DRAFT_CHARS ?? 2500);
 const SESSION_MAX_TURNS = Number(ENV.ADP_SESSION_MAX_TURNS ?? 0);
 // 模型只吐一句「我先确认/查看/开始搭建…」却漏放 <toolcall> 时的自动重试次数（0 = 关闭）
 const PROMISE_RETRIES = Number(ENV.ADP_PROMISE_RETRIES ?? 1);
-const PROMISE_HEAD_CH = /^[好我先现接马让首下明没]/;
-const PROMISE_START_RE = /^(?:好的[，,。！!\s]*|明白[，,。！!\s]*|没问题[，,。！!\s]*)?(?:我(?:们)?(?:先|现在|马上|接下来|将|会|去)?|现在(?:我|先)?|接下来(?:我|先)?|先(?:来|去|把)?|让我(?:先)?|首先(?:我)?)(?:去|来|将|会|要|开始)?(?:确认|查看|检查|读取|浏览|列出|搜索|查找|探索|分析|搭建|编写|创建|修改|编辑|运行|执行|测试|验证|梳理|了解|看看|查一下|准备)/;
+const PROMISE_HEAD_CH = /^[好我先现正即接马让首下明没]/;
+const PROMISE_START_RE = /^(?:好的[，,。！!\s]*|明白[，,。！!\s]*|没问题[，,。！!\s]*)?(?:(?:我(?:们)?(?:先|现在|马上|接下来|将|会|去)?|现在(?:我|先)?|接下来(?:我|先)?|先(?:来|去|把)?|让我(?:先)?|首先(?:我)?)(?:去|来|将|会|要|开始)?|(?:正在|即将|立刻)(?:为|帮|替)?(?:您|你)?(?:把[^\n。]{1,40}|将[^\n。]{1,40}|用[^\n。]{1,30})?)(?:确认|查看|检查|读取|浏览|列出|搜索|查找|探索|分析|搭建|编写|创建|修改|编辑|写入|写到|保存|生成|新建|运行|执行|测试|验证|梳理|了解|看看|查一下|准备)/;
 const isActionPromiseOnly = (s) => {
   const t = String(s || '').trim();
+  // 「正在运行的是…」属正常陈述，不当成行动预告误拦
+  if (/^正在(?:运行|执行)(?:的|在|着)/.test(t)) return false;
   return t.length > 0 && t.length <= 160 && !/[？?]\s*$/.test(t) && PROMISE_START_RE.test(t);
 };
 
 const sessions = new Map();
 const sessionTurns = new Map();
+const activeConvo = new Map(); // convoSeed -> { model, sessionKey }，记录每段对话当前绑定的模型以防来回切换丢中间轮
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
-// 上游全局门禁：限制在途并发 + 平滑发车间隔 + 遇 460011 全局冷却，
-// 防止多个请求同时重试互相踩踏，把上游速率窗口/惩罚期越刷越死。
-let inFlight = 0;
-let lastLaunchAt = 0;
-let cooldownUntil = 0;
-let rateLimitStreak = 0;
-const waiters = [];
-let pumpTimer = null;
+// 按 AppKey 独立隔离的并发门禁与 460011 退避冷却：
+// 同一端口挂多模型时，各自应用在腾讯平台独立限流，某一个撞冷却不应卡死其他模型。
+const gates = new Map();
+function getGate(appKey) {
+  let g = gates.get(appKey);
+  if (!g) {
+    g = { appKey, inFlight: 0, lastLaunchAt: 0, cooldownUntil: 0, rateLimitStreak: 0, waiters: [], pumpTimer: null };
+    gates.set(appKey, g);
+  }
+  return g;
+}
 
-function pumpQueue() {
-  pumpTimer = null;
-  while (waiters.length) {
-    if (waiters[0].aborted) { waiters.shift(); continue; }
-    if (MAX_CONCURRENT > 0 && inFlight >= MAX_CONCURRENT) return;
+function pumpQueue(g) {
+  g.pumpTimer = null;
+  while (g.waiters.length) {
+    if (g.waiters[0].aborted) { g.waiters.shift(); continue; }
+    if (MAX_CONCURRENT > 0 && g.inFlight >= MAX_CONCURRENT) return;
 
     const now = Date.now();
-    const delay = Math.max(cooldownUntil - now, lastLaunchAt + MIN_INTERVAL_MS - now);
+    const delay = Math.max(g.cooldownUntil - now, g.lastLaunchAt + MIN_INTERVAL_MS - now);
     if (delay > 0) {
-      pumpTimer = setTimeout(pumpQueue, delay);
+      g.pumpTimer = setTimeout(() => pumpQueue(g), delay);
       return;
     }
 
-    const w = waiters.shift();
-    inFlight++;
-    lastLaunchAt = now;
+    const w = g.waiters.shift();
+    g.inFlight++;
+    g.lastLaunchAt = now;
     w.resolve();
   }
 }
 
-function schedulePump() {
-  if (!pumpTimer) pumpQueue();
+function schedulePump(g) {
+  if (!g.pumpTimer) pumpQueue(g);
 }
 
-function acquireSlot(signal) {
+function acquireSlot(g, signal) {
   if (signal?.aborted) {
     const e = new Error('aborted');
     e.name = 'AbortError';
@@ -128,25 +194,25 @@ function acquireSlot(signal) {
       const e = new Error('aborted');
       e.name = 'AbortError';
       reject(e);
-      schedulePump();
+      schedulePump(g);
     };
     signal?.addEventListener('abort', onAbort, { once: true });
-    waiters.push(entry);
-    schedulePump();
+    g.waiters.push(entry);
+    schedulePump(g);
   });
 }
 
-function releaseSlot() {
-  if (inFlight > 0) inFlight--;
-  schedulePump();
+function releaseSlot(g) {
+  if (g.inFlight > 0) g.inFlight--;
+  schedulePump(g);
 }
 
-function triggerRateLimitCooldown() {
-  rateLimitStreak++;
-  const exp = Math.min(rateLimitStreak - 1, 3);
+function triggerRateLimitCooldown(g) {
+  g.rateLimitStreak++;
+  const exp = Math.min(g.rateLimitStreak - 1, 3);
   const jitter = Math.floor(Math.random() * 600);
   const backoff = Math.min(20000, RETRY_BASE_MS * (2 ** exp)) + jitter;
-  cooldownUntil = Math.max(cooldownUntil, Date.now() + backoff);
+  g.cooldownUntil = Math.max(g.cooldownUntil, Date.now() + backoff);
   return backoff;
 }
 
@@ -286,8 +352,10 @@ function splitCodeSpans(s) {
  *  反引号包住的一律不算；光秃秃的 <toolcall> 后面没有调用体也只是提及，不算。 */
 function findLeftoverMark(text, quoteEnd = -1) {
   const src = String(text || '');
-  const masked0 = splitCodeSpans(src).map((p) => (p.code ? ' '.repeat(p.text.length) : p.text)).join('');
-  const masked = quoteEnd > 0 ? ' '.repeat(quoteEnd) + masked0.slice(quoteEnd) : masked0;
+  // 必须先跳过在 sentText 里已打开的那半截行内代码（含闭合反引号），再按成对规则扫描后续片段，否则整行奇偶反相
+  const headLen = quoteEnd > 0 ? quoteEnd : 0;
+  const maskedBody = splitCodeSpans(src.slice(headLen)).map((p) => (p.code ? ' '.repeat(p.text.length) : p.text)).join('');
+  const masked = ' '.repeat(headLen) + maskedBody;
 
   const hit = (re) => {
     const m = re.exec(masked);
@@ -327,17 +395,18 @@ function stripTagsOnly(s) {
 }
 
 /** 已发出去的正文末尾若留着一个未配对的单反引号，说明扣住的尾巴开头是行内代码引用。
- *  返回尾巴里属于那段行内代码的结束下标（不含），配不上则 -1。 */
+ *  返回尾巴里属于那段行内代码的结束下标（含闭合反引号本身），配不上则 -1。 */
 function quotedTailEnd(prefix, text) {
   const p = String(prefix || '');
   const t = String(text || '');
-  const i = p.lastIndexOf('`');
-  if (i < 0) return -1;
-  const after = p.slice(i + 1);
-  if (after.includes('`') || after.includes('\n')) return -1;
+  const parts = splitCodeSpans(p);
+  const last = parts[parts.length - 1];
+  if (!last || !last.code || !last.text.startsWith('`') || last.text.startsWith('```') || (last.text.length > 1 && last.text.endsWith('`'))) {
+    return -1;
+  }
   const close = t.indexOf('`');
   if (close < 0 || t.slice(0, close).includes('\n')) return -1;
-  return close;
+  return close + 1;
 }
 
 /** 尾巴里属于行内代码的部分原样保留，其余只删标签本身 */
@@ -408,7 +477,7 @@ function buildToolBlock(tools) {
     + '\n注意：当前接口仅支持纯文本，不支持直接查看图片，请勿调用读取图片类工具。';
 }
 
-async function chat({ content, systemRole, signal, onText, onThink, sessionKey, freshSession = false, live }) {
+async function chat({ content, systemRole, signal, onText, onThink, sessionKey, freshSession = false, live, appKey, gate }) {
   let sessionId = crypto.randomBytes(16).toString('hex');
   if (MODE === 'session' && sessionKey) {
     sessionId = (!freshSession && sessions.get(sessionKey)) || sessionId;
@@ -427,7 +496,7 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
     request_id: crypto.randomUUID(),
     content,
     session_id: sessionId,
-    bot_app_key: APPKEY,
+    bot_app_key: appKey,
     visitor_biz_id: VISITOR_BIZ_ID,
     incremental: true,
     streaming_throttle: THROTTLE,
@@ -520,7 +589,7 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
         if (isEcho) echoed = true;
         if (typeof c === 'string' && c) {
           if (isEcho && c === content) continue;
-          rateLimitStreak = 0;
+          if (gate) gate.rateLimitStreak = 0;
           text += c;
           onText?.(c, text);
         } else if (isEcho) {
@@ -536,7 +605,7 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
           ? procs.map((p) => p?.debugging?.content || '').join('')
           : (j?.payload?.content ?? j?.payload?.text ?? '');
         if (typeof c !== 'string' || !c) continue;
-        rateLimitStreak = 0;
+        if (gate) gate.rateLimitStreak = 0;
         think += c;
         onThink?.(c);
         continue;
@@ -604,10 +673,11 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
   return { text, think, usage, timedOut, sawFinal };
 }
 
-/** 带全局门禁与首字前 460011 自动退避重试的 chat 包装 */
+/** 带按 AppKey 独立门禁与首字前 460011 自动退避重试的 chat 包装 */
 async function chatWithGate(opts) {
   // 默认关闭：实测救场重试在真实长任务上从没成功过，只会白烧一整轮（长任务一轮 5～9 分钟）
   const THINK_RETRIES = Number(ENV.ADP_THINK_RETRIES ?? 0);
+  const gate = getGate(opts.appKey);
   let emittedAny = false;
   let thinkRetries = 0;
   let curContent = opts.content;
@@ -616,24 +686,25 @@ async function chatWithGate(opts) {
   let freshSession = !!opts.freshSession;
   const wrapped = {
     ...opts,
+    gate,
     onText: (d, full) => { emittedAny = true; opts.onText?.(d, full); },
     onThink: (d) => { emittedAny = true; opts.onThink?.(d); },
   };
 
   for (let attempt = 0; ; attempt++) {
-    await acquireSlot(opts.signal);
+    await acquireSlot(gate, opts.signal);
     try {
       const res = await chat({ ...wrapped, content: curContent, freshSession });
       // 上游偶发 0 字秒断（既无正文、无思考也无 usage），在未向客户端输出任何内容前自动重试一次
       if (!res.text && !res.think && !res.usage && !emittedAny && attempt < 1) {
-        log('⚠ 上游返回空流（0 字无 usage），自动重试一次');
+        log(`⚠ [${opts.modelLabel || 'upstream'}] 上游返回空流（0 字无 usage），自动重试一次`);
         continue;
       }
       // 思考完没出正文（超时或被平台断流）时，附带思考尾部结论自动救场重试（默认关闭）
       if (!res.text && res.think && !res.usage && thinkRetries < THINK_RETRIES) {
         thinkRetries++;
         const reason = res.timedOut ? '超时' : '断流';
-        log(`⚠ 上游思考 ${res.think.length} 字后${reason}未出正文，自动救场重试（${thinkRetries}/${THINK_RETRIES}）`);
+        log(`⚠ [${opts.modelLabel || 'upstream'}] 上游思考 ${res.think.length} 字后${reason}未出正文，自动救场重试（${thinkRetries}/${THINK_RETRIES}）`);
         opts.onThink?.(`\n\n[代理提示：上游思考后${reason}未出正文，正在自动精简重试…]\n\n`);
         const base = opts.fullContent || opts.content;
         const tail = res.think.slice(-DRAFT_CHARS).trim();
@@ -641,17 +712,17 @@ async function chatWithGate(opts) {
         freshSession = true;
         continue;
       }
-      rateLimitStreak = 0;
+      gate.rateLimitStreak = 0;
       return res;
     } catch (e) {
       if (e?.isRateLimit && !emittedAny && attempt < MAX_RETRIES) {
-        const backoff = triggerRateLimitCooldown();
-        log(`⚠ 上游限流 (${e.code || '460011'})，全局冷却 ${backoff}ms 后第 ${attempt + 1}/${MAX_RETRIES} 次重试`);
+        const backoff = triggerRateLimitCooldown(gate);
+        log(`⚠ [${opts.modelLabel || 'upstream'}] 上游限流 (${e.code || '460011'})，冷却 ${backoff}ms 后第 ${attempt + 1}/${MAX_RETRIES} 次重试`);
         continue;
       }
       throw e;
     } finally {
-      releaseSlot();
+      releaseSlot(gate);
     }
   }
 }
@@ -712,23 +783,33 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/healthz') {
+    let inFlight = 0;
+    let queued = 0;
+    for (const g of gates.values()) {
+      inFlight += g.inFlight;
+      queued += g.waiters.filter((w) => !w.aborted).length;
+    }
     return sendJson(res, 200, {
-      ok: true, mode: 'adp', model: MODEL_NAME, ctx: MODE,
-      key: APPKEY ? 'present' : 'missing',
-      inFlight, queued: waiters.filter((w) => !w.aborted).length,
+      ok: true, mode: 'adp', model: defaultModel, models: [...modelMap.keys()], ctx: MODE,
+      key: modelMap.size ? 'present' : 'missing',
+      inFlight, queued,
     });
   }
 
   if (url.pathname === '/v1/models' || url.pathname === '/models') {
     return sendJson(res, 200, {
       object: 'list',
-      data: [{ id: MODEL_NAME, object: 'model', created: 0, owned_by: 'tencent-adp', name: MODEL_NAME }],
+      data: [...modelMap.keys()].map((id) => ({ id, object: 'model', created: 0, owned_by: 'tencent-adp', name: id })),
     });
   }
 
   if (url.pathname.startsWith('/v1/models/') && req.method === 'GET') {
-    const mid = decodeURIComponent(url.pathname.slice('/v1/models/'.length)).trim() || MODEL_NAME;
-    return sendJson(res, 200, { id: mid, object: 'model', created: 0, owned_by: 'tencent-adp', name: mid });
+    const mid = decodeURIComponent(url.pathname.slice('/v1/models/'.length)).trim();
+    const resolved = resolveModel(mid);
+    if (!resolved) {
+      return sendJson(res, 404, { error: { message: `未配置模型 "${mid}"，当前已配置: ${[...modelMap.keys()].join(', ')}`, type: 'invalid_request_error', code: 'model_not_found' } });
+    }
+    return sendJson(res, 200, { id: resolved.model, object: 'model', created: 0, owned_by: 'tencent-adp', name: resolved.model });
   }
 
   if ((url.pathname === '/v1/chat/completions' || url.pathname === '/chat/completions') && req.method === 'POST') {
@@ -738,14 +819,25 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 401, { error: { message: 'invalid api key', type: 'authentication_error', code: 'invalid_api_key' } });
       }
     }
-    if (!APPKEY) return sendJson(res, 500, { error: { message: '未配置 ADP_APPKEY', type: 'server_error', code: 'missing_appkey' } });
+    if (!modelMap.size) return sendJson(res, 500, { error: { message: '未配置任何模型 AppKey（请在 config.txt 的 [models] 下按 模型名=AppKey 填写）', type: 'server_error', code: 'missing_appkey' } });
 
     let body;
     try { body = await readBody(req); } catch {
       return sendJson(res, 400, { error: { message: 'bad json', type: 'invalid_request_error', code: 'invalid_json' } });
     }
 
-    const reqModel = (typeof body.model === 'string' && body.model.trim()) ? body.model.trim() : MODEL_NAME;
+    const resolved = resolveModel(body.model);
+    if (!resolved) {
+      return sendJson(res, 400, {
+        error: {
+          message: `未配置模型 "${String(body.model || '').trim()}"，可用模型: ${[...modelMap.keys()].join(', ')}`,
+          type: 'invalid_request_error',
+          code: 'model_not_found',
+        },
+      });
+    }
+    const reqModel = resolved.model;
+    const reqAppKey = resolved.key;
     const msgs = Array.isArray(body.messages) ? body.messages : [];
     const tools = Array.isArray(body.tools) ? body.tools : [];
     const toolChoice = body.tool_choice ?? 'auto';
@@ -802,20 +894,38 @@ const server = http.createServer(async (req, res) => {
       }
 
       const firstUser = nonSystem.find((m) => m?.role === 'user');
-      // 会话键：用「本次对话的第一句真人提问」而不是 body.user。
-      // DSH 在不同对话里传的 user 可能是同一个值，只按 user 取键会让
-      // 新对话续到旧对话的上下文上（实测串过）。
+      // 会话键：用「模型名 + user + 本次对话的第一句真人提问」。
+      // 既防止不同对话传相同 body.user 时串线，也防止同端口切换模型时把旧模型 session_id 传给新模型。
       const firstRealUser = realUser[0] || '';
-      const seed = `${body.user || ''}|${firstRealUser || textOfMsg(firstUser) || 'default'}`;
-      sessionKey = crypto.createHash('sha256').update(seed).digest('hex').slice(0, 16);
+      const convoRaw = `${body.user || ''}|${firstRealUser || textOfMsg(firstUser) || 'default'}`;
+      const convoSeed = crypto.createHash('sha256').update(convoRaw).digest('hex').slice(0, 16);
+      sessionKey = crypto.createHash('sha256').update(`${reqModel}|${convoRaw}`).digest('hex').slice(0, 16);
+
+      // 如果同一对话中途切换到别的模型：失效旧模型的 session 绑定（避免来回切回时漏掉中间轮），
+      // 随后新模型会因 !sessions.has(sessionKey) 自动触发下方 flattenCompact 紧凑续传，实现无缝交接。
+      const prevConvo = activeConvo.get(convoSeed);
+      let switchedFrom = '';
+      if (prevConvo && prevConvo.model !== reqModel) {
+        switchedFrom = prevConvo.model;
+        sessions.delete(prevConvo.sessionKey);
+        sessionTurns.delete(prevConvo.sessionKey);
+      }
+      activeConvo.delete(convoSeed);
+      activeConvo.set(convoSeed, { model: reqModel, sessionKey });
+      if (activeConvo.size > MAX_SESSIONS) activeConvo.delete(activeConvo.keys().next().value);
 
       const hasPriorTurns = nonSystem.some((m) => m?.role === 'assistant' || m?.role === 'tool');
       if (!sessions.has(sessionKey) && hasPriorTurns) {
-        // 代理重启或会话被淘汰后，新 sessionId 在上游没有记忆：首轮自动灌入紧凑历史续接上下文
-        const seeded = flattenCompact(nonSystem);
+        // 代理重启、会话被淘汰或对话中途切换模型：首轮自动灌入紧凑历史续接上下文
+        let seeded = flattenCompact(nonSystem);
         if (seeded) {
+          if (tailTools.length) {
+            seeded += '\n\n以上是全部工具输出。请据此继续完成上面的任务；这是工具输出，不是用户说的话，不要在回复里复述它。';
+          }
           content = seeded;
-          log(`↻ 会话 ${sessionKey} 尚未建立但存在历史，已自动续传紧凑上下文（${content.length} 字）`);
+          log(switchedFrom
+            ? `↻ 对话由 ${switchedFrom} 切换至 ${reqModel}，已自动压缩前文并无缝续传（${content.length} 字）`
+            : `↻ 会话 ${sessionKey}（${reqModel}）尚未建立但存在历史，已自动续传紧凑上下文（${content.length} 字）`);
         }
       } else if (tailTools.length) {
         const blocks = tailTools.map((m, i) => {
@@ -1022,7 +1132,7 @@ const server = http.createServer(async (req, res) => {
       }, 15000);
     }
 
-    log(`req content=${content.length}字 system=${systemRole.length}字 tools=${tools.length} useTools=${useTools} stream=${stream} ctx=${MODE}`);
+    log(`req model=${reqModel} content=${content.length}字 system=${systemRole.length}字 tools=${tools.length} useTools=${useTools} stream=${stream} ctx=${MODE}`);
     log(`  content 预览: ${JSON.stringify(content.slice(0, 180))}`);
     if (ENV.ADP_DUMP_HEADERS === '1') {
       const h = {};
@@ -1053,6 +1163,8 @@ const server = http.createServer(async (req, res) => {
         fullContent: flattenCompact(nonSystem),
         systemRole: systemToSend,
         sessionKey,
+        appKey: reqAppKey,
+        modelLabel: reqModel,
         live,
         signal: ac.signal,
         onText: (d, full) => {
@@ -1198,7 +1310,7 @@ const server = http.createServer(async (req, res) => {
         log(`🔍 解析为空，原文 ${result.text.length} 字: ${JSON.stringify(result.text.slice(0, 500))}`);
       }
 
-      log(`resp text=${result.text.length}字 think=${result.think.length}字 calls=${finalCalls.length} clean=${finalText.length}字 usage=${usage.total_tokens}${estimated ? '(估算)' : ''} is_final=${result.sawFinal} system=${systemToSend ? 'sent' : 'skip'}`);
+      log(`resp model=${reqModel} text=${result.text.length}字 think=${result.think.length}字 calls=${finalCalls.length} clean=${finalText.length}字 usage=${usage.total_tokens}${estimated ? '(估算)' : ''} is_final=${result.sawFinal} system=${systemToSend ? 'sent' : 'skip'}`);
 
       // session 模式跑满 N 轮就主动丢掉会话，下一轮自动灌压缩历史续传（默认关闭）
       if (MODE === 'session' && sessionKey && SESSION_MAX_TURNS > 0) {
@@ -1354,10 +1466,10 @@ const server = http.createServer(async (req, res) => {
   sendJson(res, 404, { error: { message: 'not found', type: 'invalid_request_error', code: 'not_found' } });
 });
 
-if (!APPKEY) {
-  console.error('\n没有读到 ADP_APPKEY。');
-  console.error('解决：用记事本打开 config.txt，把 ADP_APPKEY= 后面填上你的密钥。');
-  console.error('密钥在平台的「应用发布 / API 密钥」页面，见 README 的「如何获取 AppKey」。\n');
+if (!modelMap.size) {
+  console.error('\n没有读到任何模型 AppKey。');
+  console.error('解决：用记事本打开 config.txt，在 [models] 下面按「模型名=128位AppKey」填写（单模型写一行，多模型按行往下加）。');
+  console.error('密钥在平台的「应用发布 / API 调用」页面，见 README 的「如何获取 AppKey」。\n');
   process.exit(1);
 }
 
@@ -1373,5 +1485,6 @@ server.on('error', (e) => {
 });
 
 server.listen(PORT, HOST, () => {
-  log(`TencentADP2API on http://${HOST}:${PORT}/v1  model=${MODEL_NAME}  ctx=${MODE}  key=${APPKEY ? 'ok' : 'MISSING'}`);
+  const modelList = [...modelMap.keys()].join(', ');
+  log(`TencentADP2API on http://${HOST}:${PORT}/v1  models=[${modelList}]  default=${defaultModel}  ctx=${MODE}  keys=ok`);
 });

@@ -1,11 +1,15 @@
 # TencentADP2API 配置文件模板
-# 复制成 config.txt（或首次双击 启动.cmd 时自动生成），填入 ADP_APPKEY 即可。
+# 复制成 config.txt（或首次双击 启动.cmd 时自动生成），在 [models] 下按行填入你的「模型名=AppKey」即可。
 # 也支持命名为 config.ini / config.cfg / .env（均已加入 .gitignore，不会提交到 Git）。
 
-# 必填：腾讯云智能体开发平台应用的 AppKey
-# 获取方式见 README「如何获取 AppKey」
-ADP_APPKEY=
+[models]
+# 必填：一行写一个「模型名=128位AppKey」（获取方式见 README「如何获取 AppKey」）。
+# 只用一个模型就填这一行；有多个模型按行往下加，DSH / 客户端就能从一个端口看到全部模型。
+deepseek-flash=
+# minimax-m4=
+# kimi=
 
+[global]
 # 端口（默认 8848）
 PORT=8848
 
@@ -15,11 +19,11 @@ HOST=127.0.0.1
 # 访问口令：设置后客户端必须带 Authorization: Bearer <值>
 PROXY_KEY=
 
-# 客户端里显示的模型名
+# 默认模型名（请求不传 model 时使用；若未配置或省略，默认取 [models] 第一行）
 ADP_MODEL=deepseek-flash
 
 # 上下文模式：
-#   session   服务端记住上下文，只发最新一句（推荐，省 token）
+#   session   服务端记住上下文，只发最新一句（推荐，省 token；切模型时自动压缩续传）
 #   stateless 每次请求重发完整历史
 COPY_MODE=session
 
@@ -27,6 +31,7 @@ COPY_MODE=session
 # NODE=node
 
 # 以下为进阶可选参数（一般保持默认即可）
+# 如需通过纯环境变量传多模型：ADP_MODELS=deepseek-flash=KEY1,minimax-m4=KEY2
 # ADP_MAX_SESSIONS=500
 # 上游多少毫秒一帧都不推就判定断流（默认 90000；空帧期上游一直在推帧，不受影响）
 # ADP_IDLE_MS=90000

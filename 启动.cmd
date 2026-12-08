@@ -13,12 +13,12 @@ if "%CFG%"=="" if exist "config.ini" set "CFG=config.ini"
 if "%CFG%"=="" if exist "config.cfg" set "CFG=config.cfg"
 if "%CFG%"=="" if exist ".env" set "CFG=.env"
 
-if "%CFG%"=="" if "%ADP_APPKEY%"=="" (
+if "%CFG%"=="" if "%ADP_APPKEY%"=="" if "%ADP_MODELS%"=="" (
   if exist "config.example" (
     copy /y "config.example" "config.txt" >nul
     echo.
     echo  Created config.txt from config.example.
-    echo  Open config.txt with Notepad, fill in ADP_APPKEY=, save, then run this script again.
+    echo  Open config.txt with Notepad, fill in model=AppKey under [models], save, then run again.
     echo  See README - How to get AppKey.
     echo.
     pause
@@ -31,20 +31,13 @@ if "%NODE%"=="" set "NODE=node"
 if "%PORT%"=="" set "PORT=8848"
 if "%COPY_MODE%"=="" set "COPY_MODE=session"
 
-REM --- load key=value pairs from config file (avoid call :label under chcp + CJK filename) ---
+REM --- load only launcher display/runtime keys from config file (Node parses [models] directly) ---
 if not "%CFG%"=="" (
   for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%CFG%") do (
-    if not "%%A"=="" if not "%%B"=="" set "%%A=%%~B"
+    if /i "%%A"=="NODE" if not "%%B"=="" set "NODE=%%~B"
+    if /i "%%A"=="PORT" if not "%%B"=="" set "PORT=%%~B"
+    if /i "%%A"=="COPY_MODE" if not "%%B"=="" set "COPY_MODE=%%~B"
   )
-)
-
-if "%ADP_APPKEY%"=="" (
-  echo.
-  echo  ADP_APPKEY is empty. Open %CFG% with Notepad and fill it in.
-  echo  See README - How to get AppKey.
-  echo.
-  pause
-  exit /b 1
 )
 
 echo.
