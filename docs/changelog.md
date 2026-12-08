@@ -35,6 +35,9 @@
 - **文档**：[工具调用桥接与平台说明](tool-calling.md) 新增「行内代码里引用的调用不执行」一节
 - **修复**：补齐真实上游端到端实测暴露出的两处问题 —— ① 非流式下，行内单反引号里被跳过执行的 `<toolcall>` / DSML / 裸 JSON 等示例不再从 `clean` 中被删空，流式与非流式正文均完整保留；② `write` / `edit` 等合法 JSON 参数里内嵌 `` `<toolcall>` ``、完整 `<toolcall>...</toolcall>` 或 `DSML` 字样时不再被截断：`extractToolcallXml()` 改用外层 JSON 花括号配平切边界，来自合法 JSON 的参数跳过 `sanitizeArg()` 截断（非 JSON 形态照常清洗），流式 `emitEarlyStandardCalls()` 跳过处于前一个 `{...}` 内部的匹配，防误发第二条 header。**实测**（真实多 Agent 上游端到端 + `dsh-path-test` 13/13 + `full-test` 22/22）：流式/非流式行内反引号引用均 `tool_calls=[]` 且正文一字未丢；`write` 写入含 `` `<toolcall>` `` 与完整嵌套 `<toolcall>` 的内容参数全部完整保留。详见 [工具调用桥接与平台说明](tool-calling.md#行内代码里引用的调用不执行2026-12-07)
 - **修复**：模型在多 Agent 应用上偶发只在 `task_done.final_response` 里吐一句「我先确认工作目录/开始搭建…」空头预告却漏附 `<toolcall>`，导致客户端直接停机 —— ① 改强 `buildToolBlock()`，去掉诱导先写说明的「前面可以先写一句说明」，明确警告只写预告不附 `<toolcall>` 会立刻停机，并点破 `task_done` 只是单轮输出通道、不会终止外部多轮循环（免去模型在思考里反复怀疑机制）；② 新增空头行动预告兜底重试（`ADP_PROMISE_RETRIES=1`）：流式 `takeSafe()` 暂扣开头 160 字内疑似行动预告（带问号、长正文换行或非预告首字 0 延迟放行），若整轮真的只吐这句空话就结束且未流出正文，自动换新会话重试逼出工具调用。**实测**：mock 端到端 5 场景全过（流式/非流式空头预告自动救回 `tool_calls`、问号澄清与长正文 0 误杀、预告后跟 `<toolcall>` 正常保留正文并执行）；真实多 Agent 上游复测「顶级3D游戏开发工程师 + 创建游戏」首轮 7.1 秒直接返回 `working_directory` 调用，3 轮多轮闭环每轮仅 3.1～3.3 秒、思考 148～291 字零纠结，`dsh-path-test` 13/13 全通过
+- **修复（B）**：流式提前下发标准 `<toolcall>` 的工具名 header（保留实时路径/工具名显示）后，若收尾时判定该调用残缺或无合法可执行调用，改为被丢弃条补发闭合参数（已发前缀补 `}`、未发补 `{}`）防止客户端 JSON 解析异常，并将 `finish_reason` 改报 `length`（不再误报 `stop`）
+- **修复（C）**：裸 `<toolcall>` / `</toolcall>` 提及（无 `name=` 属性且无调用体）在非流式（`parsers.mjs`）与流式（`stripTagsOnly`）阶段均原样保留，不再被剥成空格或截断后文；带 `name=` 属性的退化空壳仍正常剥壳
+- **文档（G / D / E / F / I）**：[config.example](../config.example) 补全 `# ADP_PROMISE_RETRIES=1` 注释；[配置、日志与常见问题](config-and-faq.md)、[工具调用桥接与平台说明](tool-calling.md) 与 [实测记录](console-config-tests.md) 补充 `session` vs `stateless` 对照、单次 `write` 75,122 字实测、纯中文散文 `1.763` 字/token 验证与多 Agent 40 路并发 `0` 次 `460011` 数据
 
 ### v1.0.3
 

@@ -294,11 +294,15 @@ function findLeftoverMark(text, quoteEnd = -1) {
     return m ? { index: m.index, snippet: src.slice(m.index, m.index + 120) } : null;
   };
 
+  // 只把残余外壳标签本身删掉（不吃后面的正文），同时保留无属性的裸 <toolcall> / </toolcall> 提及
   const dsml = hit(/<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML\s*(?:[|｜]\s*){1,2}[^>]*>/i)
     || hit(/<\s*(?:[|｜]\s*){2}/);
   if (dsml) return dsml;
   const invoke = hit(/invoke\s+name\s*=\s*"[^"]*"/i) || hit(/parameter\s+name\s*=\s*"[^"]*"/i);
   if (invoke) return invoke;
+
+  const attrOpen = hit(/<\s*tool[\s_-]?call\b[^>]*\bname\s*=/i);
+  if (attrOpen) return attrOpen;
 
   // <toolcall> 家族：开标签后面有调用体才算，光秃秃的 <toolcall> 只是提及
   const openRe = /<\s*tool[\s_-]?call\b[^>]*>/gi;
@@ -314,12 +318,12 @@ function findLeftoverMark(text, quoteEnd = -1) {
   return null;
 }
 
-/** 只把标签本身删掉，不吃后面的正文。
- *  scrubMarkup 会从标记一路吃到下一个非标记字符，正文里提到 DSML / <toolcall> 时会连带吃掉整句。 */
+/** 只把残余非提及标签本身删掉，不吃后面的正文，也不误删无属性的裸 <toolcall> / </toolcall> 提及 */
 function stripTagsOnly(s) {
   return String(s || '')
     .replace(/<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML\s*(?:[|｜]\s*){1,2}[^>]*>/gi, '')
-    .replace(/<\s*\/?\s*(?:tool[\s_-]?call|tool[\s_-]?name|parameter|invoke|arguments|function_calls)\b[^>]*>/gi, '');
+    .replace(/<\s*\/?\s*tool[\s_-]?call\b[^>]*\bname\s*=[^>]*>/gi, '')
+    .replace(/<\s*\/?\s*(?:tool[\s_-]?name|parameter|invoke|arguments|function_calls)\b[^>]*>/gi, '');
 }
 
 /** 已发出去的正文末尾若留着一个未配对的单反引号，说明扣住的尾巴开头是行内代码引用。
@@ -1164,9 +1168,10 @@ const server = http.createServer(async (req, res) => {
 
       // 实测：正常收尾时上游最后一条 reply 帧一定带 is_final=true（可能是 content 为空的收尾帧）；
       // 被平台截断时流直接断掉，最后一条 reply 的 is_final=false 且没有收尾帧。
-      // 所以「没有 success token_stat」本身不能判定截断，要看有没有 is_final 收尾帧。
+      // 另外，若流式已提前发过 tool_calls header 却最终未成有效调用（如残缺/被丢弃），也不能假装正常 stop。
       const truncated = !result.usage && !result.sawFinal;
-      const finishReason = finalCalls.length ? 'tool_calls' : (truncated ? 'length' : 'stop');
+      const droppedEarlyAll = earlyEmitted.length > 0 && !finalCalls.length;
+      const finishReason = finalCalls.length ? 'tool_calls' : ((truncated || droppedEarlyAll) ? 'length' : 'stop');
       if (truncated && result.text) {
         log(`⚠ 上游未返回 token_stat，也没有 is_final 收尾帧，正文 ${result.text.length} 字可能被截断，按 finish_reason=length 上报`);
       }
@@ -1306,13 +1311,14 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      // 若某个提前发过 sentPrefix 的调用最终被丢弃，补上 '}' 保证 JSON 闭合不报 MALFORMED_RESPONSE
+      // 若某个提前发过 header / sentPrefix 的调用最终被截断或校验丢弃，补上合法闭合占位避免客户端 JSON.parse 崩溃
       for (let i = finalCalls.length; i < earlyEmitted.length; i++) {
-        if (earlyEmitted[i]?.sentPrefix) {
-          res.write(`data: ${JSON.stringify(mk({
-            tool_calls: [{ index: i, function: { arguments: '}' } }],
-          }))}\n\n`);
-        }
+        const dropped = earlyEmitted[i];
+        if (!dropped) continue;
+        log(`⚠ 第 ${i + 1} 个提前发出 header 的调用（${dropped.name}）未通过校验或被截断，已补全闭合占位`);
+        res.write(`data: ${JSON.stringify(mk({
+          tool_calls: [{ index: i, function: { arguments: dropped.sentPrefix ? '}' : '{}' } }],
+        }))}\n\n`);
       }
 
       res.write(`data: ${JSON.stringify({ ...mk({}, finishReason), usage })}\n\n`);

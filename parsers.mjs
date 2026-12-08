@@ -30,7 +30,7 @@ function scrubMarkup(s) {
   const MARKER_CH = /[<>\s/|"'=_\-A-Za-z0-9]/;
 
   for (let i = 0; i < 8; i++) {
-    const m = /DSML|<\/?\s*tool[\s_-]?call|<\/?\s*parameter\b|<\/?\s*invoke\b|<\/?\s*arguments\b/i.exec(out);
+    const m = /DSML|<\s*tool[\s_-]?call\b[^>]*\bname\s*=|<\/?\s*parameter\b|<\/?\s*invoke\b|<\/?\s*arguments\b/i.exec(out);
     if (!m) break;
 
     // 找到这个标记的起点（往回退到最近的 '<'）
@@ -98,6 +98,34 @@ function maskInlineCode(text) {
     cursor = e;
   }
   return out + src.slice(cursor);
+}
+
+/** 判定某段文本里是否真的存在残缺工具调用边界，返回应裁切下标，光秃秃的 <toolcall> 提及返回 -1 */
+function findBareCutIndex(text) {
+  const masked = maskInlineCode(text);
+  let cut = -1;
+  const check = (idx) => { if (idx >= 0 && (cut < 0 || idx < cut)) cut = idx; };
+
+  check(masked.search(/<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML|invoke\s+name\s*=|parameter\s+name\s*=|<\/?\s*parameter|<\/?\s*invoke/i));
+  check(masked.search(/<\s*tool[\s_-]?call\b[^>]*\bname\s*=/i));
+
+  const openRe = /<\s*tool[\s_-]?call\b[^>]*>/gi;
+  let m;
+  while ((m = openRe.exec(masked))) {
+    const after = masked.slice(m.index + m[0].length);
+    if (/^\s*(?:<\s*\/\s*tool[\s_-]?call\b|$)/i.test(after)) continue;
+    const look = after.slice(0, 200);
+    const hasBody = /^\s*(?:[{<]|"?name"?\s*[:=])/i.test(after)
+      || /\{\s*"|<\s*parameter\b|<\s*tool[\s_-]?name\b|<\s*arguments\b|invoke\s+name\s*=/i.test(look);
+    if (hasBody) { check(m.index); break; }
+  }
+  return cut;
+}
+
+/** 清理残留外壳标签（保留无属性的裸 <toolcall> / </toolcall> 提及） */
+function stripResidualToolTags(seg) {
+  return String(seg || '')
+    .replace(/<\/?tool[\s_-]?call\b[^>]*\bname\s*=[^>]*>/gi, '');
 }
 
 /** 模型在行内代码里引用协议（`<toolcall>{"name":...}</toolcall>`）时只是举例，不该被执行 */
@@ -426,7 +454,7 @@ function extractToolcallXml(text, allowed) {
   for (let i = rmSpans.length - 1; i >= 0; i--) {
     clean = clean.slice(0, rmSpans[i][0]) + clean.slice(rmSpans[i][1]);
   }
-  clean = mapOutsideInlineCode(clean, (seg) => seg.replace(/<\/?tool[\s_-]?call\b[^>]*>/gi, ''))
+  clean = mapOutsideInlineCode(clean, stripResidualToolTags)
     .replace(/\n{3,}/g, '\n\n')
     .trim();
   return { calls, clean };
@@ -652,8 +680,8 @@ function extractCallsRaw(text, tools) {
   {
     const pseudo = extractPseudoCalls(text, allowed);
     if (pseudo.length) {
-      let rest = mapOutsideInlineCode(text, (seg) => seg.replace(/<\/?\s*tool\s*call\s*>/gi, ''));
-      const cut = maskInlineCode(rest).search(/<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML|<\/?\s*tool[\s_-]?call|invoke\s+name\s*=|parameter\s+name\s*=/i);
+      let rest = mapOutsideInlineCode(text, stripResidualToolTags);
+      const cut = findBareCutIndex(rest);
       if (cut >= 0) rest = rest.slice(0, cut);
       return { calls: pseudo, clean: mapOutsideInlineCode(rest, scrubMarkup).trim() };
     }
@@ -806,7 +834,7 @@ function extractCallsRaw(text, tools) {
 
     if (calls.length) {
       acc = mapOutsideInlineCode(acc, (seg) =>
-        seg.replace(/<\/?tool[\s_-]?call\b[^>]*>/gi, '')
+        stripResidualToolTags(seg)
           .replace(/<\/?tool>\s*<\/tool>/gi, '')
           .replace(/<\/?system>[\s\S]*?<\/system>/gi, '')
       ).trim();
@@ -815,14 +843,13 @@ function extractCallsRaw(text, tools) {
   }
 
   // 裁切点：不只有 DSML 外壳，模型有时只输出 invoke/parameter 裸标签，
-  // 那些也必须从正文里切掉，否则整段会糊到聊天里；但单反引号行内代码里的引用不算。
-  const CUT_RE = /<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML|<\/?tool[\s_-]?call|invoke\s+name\s*=|parameter\s+name\s*=|<\/?\s*parameter|<\/?\s*invoke/i;
+  // 那些也必须从正文里切掉，否则整段会糊到聊天里；但单反引号行内代码或裸 <toolcall> 提及不算。
   let clean = text;
-  const first = maskInlineCode(text).search(CUT_RE);
+  const first = findBareCutIndex(text);
   if (first >= 0) {
     clean = text.slice(0, first).trim();
   }
-  clean = mapOutsideInlineCode(clean, (seg) => scrubMarkup(seg.replace(MARK, '').replace(/<\/?tool[\s_-]?call\b[^>]*>/gi, ''))).trim();
+  clean = mapOutsideInlineCode(clean, (seg) => scrubMarkup(stripResidualToolTags(seg.replace(MARK, '')))).trim();
   return { calls, clean };
 }
 
