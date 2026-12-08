@@ -80,6 +80,8 @@ JSON 里的参数容器字段名支持：`arguments` / `args` / `params` / `para
 短任务实测：`write` 一次 → `tool_calls` → 客户端真落盘 → 回传结果 → 第二轮 `stop` 收尾。
 
 > 换回**旧的单 Agent 应用**（不强制 `task_done`）时，这套说法是假的，模型可能去调一个不存在的 `task_done` 函数。按当前推荐配置（多 Agent 应用，Agent 名建议「通用助手」）不用管。
+>
+> **补充实测（关闭控制台「澄清询问」开关）**：若在控制台「Agent 高级设置」里关闭「澄清询问」，实测平台会把 `ask_user` 从底层函数表里移除，模型思考原文变成 `The available tools are only task_done`，不再发生 `ask_user` vs `task_done` 纠结；带工具表的模糊指令也会直接调 `working_directory` 等探查工具动手，同时普通问答照常返回正常内容（见 [AppKey 教程 · Agent 高级设置](appkey-guide.md#agent-高级设置关键-3-项)）。
 
 ## 分轮 write/edit 提示已删除（2026-12-07）
 

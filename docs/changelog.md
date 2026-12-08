@@ -38,6 +38,7 @@
 - **修复（B）**：流式提前下发标准 `<toolcall>` 的工具名 header（保留实时路径/工具名显示）后，若收尾时判定该调用残缺或无合法可执行调用，改为被丢弃条补发闭合参数（已发前缀补 `}`、未发补 `{}`）防止客户端 JSON 解析异常，并将 `finish_reason` 改报 `length`（不再误报 `stop`）
 - **修复（C）**：裸 `<toolcall>` / `</toolcall>` 提及（无 `name=` 属性且无调用体）在非流式（`parsers.mjs`）与流式（`stripTagsOnly`）阶段均原样保留，不再被剥成空格或截断后文；带 `name=` 属性的退化空壳仍正常剥壳
 - **文档（G / D / E / F / I）**：[config.example](../config.example) 补全 `# ADP_PROMISE_RETRIES=1` 注释；[配置、日志与常见问题](config-and-faq.md)、[工具调用桥接与平台说明](tool-calling.md) 与 [实测记录](console-config-tests.md) 补充 `session` vs `stateless` 对照、单次 `write` 75,122 字实测、纯中文散文 `1.763` 字/token 验证与多 Agent 40 路并发 `0` 次 `460011` 数据
+- **文档（Agent 高级设置）**：[AppKey 教程](appkey-guide.md) 与 [工具调用桥接与平台说明](tool-calling.md) 补充控制台「Agent 高级设置」入口与选项 4 张截图及推荐配置（拉高「上下文轮数」、关闭「澄清询问」使底层仅保留 `task_done`、保持「文本格式」勿选 `JSON格式`），附关闭「澄清询问」后直连/代理与普通问答的实测结果
 
 ### v1.0.3
 
