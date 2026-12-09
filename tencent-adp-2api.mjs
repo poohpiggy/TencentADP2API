@@ -15,6 +15,9 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   extractCalls, filterUsableCalls, stripDegenerateShells, isInsideInlineCode, matchBrace,
 } from './parsers.mjs';
@@ -139,8 +142,9 @@ const PROMISE_PREFIX_RE = new RegExp(`^${PROMISE_GREET_HEAD}(?:那)?(?:我(?:们
 const PROMISE_START_RE = new RegExp(`^${PROMISE_GREET_HEAD}${PROMISE_ACTOR_HEAD}${PROMISE_MOD_TAIL}${PROMISE_VERBS}`);
 const isActionPromiseOnly = (s) => {
   const t = String(s || '').trim();
-  // 「正在运行的是…」属正常陈述，不当成行动预告误拦
+  // 「正在运行的是…」属正常陈述，不当成行动预告误拦；正文已带本地预览图或托管链接也不算空头预告
   if (/^正在(?:运行|执行|处理|使用|查看)(?:的|在|着)/.test(t)) return false;
+  if (/!?\[[^\]\r\n]*\]\([^)\r\n]+\)/.test(t) && (t.includes('![') || /\/_(?:img|ws|file)\//.test(t))) return false;
   return t.length > 0 && t.length <= 200 && !/[？?]\s*$/.test(t) && PROMISE_START_RE.test(t);
 };
 const REFUSAL_HEAD_CH = /^[本执工所当抱]/;
@@ -459,6 +463,449 @@ function scrubTail(text, quoteEnd = -1, sentText = '') {
   return sentText ? out.replace(/[ \t]+\n/g, '\n').trimEnd() : out.trim();
 }
 
+// 仅托管本地常见光栅图片作内嵌图；工作区与单文件托管共用同一套敏感文件过滤与安全静态响应逻辑。
+// 一律只通过反代签发的 128-bit 随机 token 暴露路径，绝不开放任意盘符读取接口。
+const IMAGE_MIME = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
+};
+const FILE_MIME = {
+  ...IMAGE_MIME,
+  '.svg': 'image/svg+xml',
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.cjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/plain; charset=utf-8',
+  '.markdown': 'text/plain; charset=utf-8',
+  '.log': 'text/plain; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.ts': 'text/plain; charset=utf-8',
+  '.tsx': 'text/plain; charset=utf-8',
+  '.jsx': 'text/plain; charset=utf-8',
+  '.py': 'text/plain; charset=utf-8',
+  '.ps1': 'text/plain; charset=utf-8',
+  '.sh': 'text/plain; charset=utf-8',
+  '.bat': 'text/plain; charset=utf-8',
+  '.cmd': 'text/plain; charset=utf-8',
+  '.yml': 'text/plain; charset=utf-8',
+  '.yaml': 'text/plain; charset=utf-8',
+  '.toml': 'text/plain; charset=utf-8',
+  '.ini': 'text/plain; charset=utf-8',
+  '.c': 'text/plain; charset=utf-8',
+  '.cpp': 'text/plain; charset=utf-8',
+  '.h': 'text/plain; charset=utf-8',
+  '.rs': 'text/plain; charset=utf-8',
+  '.go': 'text/plain; charset=utf-8',
+  '.java': 'text/plain; charset=utf-8',
+  '.pdf': 'application/pdf',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.glb': 'model/gltf-binary',
+  '.gltf': 'model/gltf+json',
+};
+const MAX_LOCAL_IMAGE_BYTES = 25 * 1024 * 1024;
+const MAX_LOCAL_FILE_BYTES = 100 * 1024 * 1024;
+const MAX_LOCAL_ASSETS = 500;
+const MAX_LOCAL_WORKSPACES = 200;
+const localImages = new Map();       // token -> { filePath, normKey, ext, mime }
+const localImageByKey = new Map();
+const localFiles = new Map();        // token -> { filePath, normKey, ext, mime, name }
+const localFileByKey = new Map();
+const localWorkspaces = new Map();   // token -> { rootDir, normKey }
+const localWorkspaceByKey = new Map();
+
+// 统一匹配 ![alt](src) 与 [label](src)，支持尖括号 <...> 及路径里带一层圆括号如 index (1).html
+const MD_REF_PATTERN = '(!?)\\[([^\\]\\r\\n]{0,200})\\]\\((<(?:[^>\\r\\n]+)>|(?:[^()\\r\\n]|(?:\\([^()\\r\\n]*\\))){1,500})\\)';
+const MD_REF_RE = new RegExp(MD_REF_PATTERN, 'g');
+const MD_REF_START_RE = new RegExp('^' + MD_REF_PATTERN);
+
+const normFsKey = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+
+function registerLruToken(map, byKey, normKey, makeEntry, maxSize) {
+  const existing = byKey.get(normKey);
+  if (existing && map.has(existing)) {
+    const entry = map.get(existing);
+    map.delete(existing);
+    map.set(existing, entry);
+    return { token: existing, entry };
+  }
+  if (map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    const oldEntry = map.get(oldest);
+    map.delete(oldest);
+    if (oldEntry) byKey.delete(oldEntry.normKey);
+  }
+  const token = crypto.randomBytes(16).toString('hex');
+  const entry = { ...makeEntry(), normKey };
+  map.set(token, entry);
+  byKey.set(normKey, token);
+  return { token, entry };
+}
+
+function isSensitivePath(absPath) {
+  const parts = path.resolve(absPath).split(/[\\/]+/).filter(Boolean);
+  for (const p of parts) {
+    const low = p.toLowerCase();
+    if (low === '.git' || low === '.svn' || low === '.ssh' || low === '.gnupg') return true;
+    if (low === '.env' || low.startsWith('.env.')) return true;
+  }
+  const base = (parts[parts.length - 1] || '').toLowerCase();
+  if (/^(?:config\.(?:txt|json|ya?ml|toml|ini|conf)|\.npmrc|\.pypirc|\.netrc|id_rsa.*|id_ed25519.*)$/.test(base)) return true;
+  if (/\.(?:pem|key|pfx|p12)$/.test(base)) return true;
+  return false;
+}
+
+function isWithinDir(rootDir, targetAbs) {
+  const rel = path.relative(normFsKey(path.resolve(rootDir)), normFsKey(path.resolve(targetAbs)));
+  return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+}
+
+function isSafeWorkspaceRoot(dir) {
+  let abs;
+  try { abs = path.resolve(dir); } catch { return false; }
+  // 绝不把盘符根目录、系统目录或用户家目录顶层直接整棵挂成 HTTP 目录
+  if (path.dirname(abs) === abs) return false;
+  const absCmp = normFsKey(abs);
+  const home = os.homedir ? path.resolve(os.homedir()) : '';
+  if (home) {
+    const homeCmp = normFsKey(home);
+    if (absCmp === homeCmp || homeCmp.startsWith(absCmp + path.sep)) return false;
+  }
+  if (process.platform === 'win32') {
+    const parts = absCmp.split('\\').filter(Boolean);
+    if (parts.length >= 2 && (parts[1] === 'windows' || parts[1] === 'programdata')) return false;
+    if (parts.length === 2 && (parts[1] === 'users' || parts[1] === 'program files' || parts[1] === 'program files (x86)')) return false;
+  } else {
+    const sysDirs = ['/etc', '/usr', '/bin', '/sbin', '/system', '/library', '/var', '/proc', '/sys', '/dev'];
+    if (sysDirs.some((d) => absCmp === d || absCmp.startsWith(d + '/'))) return false;
+  }
+  return true;
+}
+
+function extractWorkspaceContext(msgs) {
+  const searchDirs = [];
+  const wsRoots = [];
+  const seenSearch = new Set();
+  const seenWs = new Set();
+  const tryDir = (d) => {
+    if (!d) return;
+    const cleanD = /^[a-zA-Z]:\\\\/.test(d) ? d.replace(/\\{2,}/g, '\\') : d;
+    const key = normFsKey(cleanD);
+    if (seenSearch.has(key) || seenSearch.size >= 16) return;
+    try {
+      const st = fs.statSync(cleanD);
+      if (!st.isDirectory()) return;
+      seenSearch.add(key);
+      searchDirs.push(cleanD);
+      if (!seenWs.has(key) && isSafeWorkspaceRoot(cleanD)) {
+        seenWs.add(key);
+        wsRoots.push(cleanD);
+      }
+    } catch { /* 忽略不存在的路径 */ }
+  };
+  const addPath = (raw) => {
+    if (!raw || seenSearch.size >= 16) return;
+    let clean = String(raw).trim().replace(/[.,;:!?)'"`>\]]+$/, '');
+    if (/^[a-zA-Z]:\\\\/.test(clean)) clean = clean.replace(/\\{2,}/g, '\\');
+    if (!clean) return;
+    try {
+      const abs = path.resolve(clean);
+      const st = fs.statSync(abs);
+      if (st.isDirectory()) { tryDir(abs); return; }
+      if (st.isFile()) { tryDir(path.dirname(abs)); return; }
+    } catch {
+      tryDir(path.dirname(clean));
+    }
+  };
+
+  const list = Array.isArray(msgs) ? msgs : [];
+  for (let i = list.length - 1; i >= 0 && seenSearch.size < 16; i--) {
+    const m = list[i];
+    const chunks = [];
+    const txt = textOfMsg(m);
+    if (txt) chunks.push(txt);
+    if (Array.isArray(m?.tool_calls)) {
+      for (const tc of m.tool_calls) {
+        if (tc?.function?.arguments) chunks.push(String(tc.function.arguments));
+      }
+    }
+    const blob = chunks.join('\n').slice(0, 60000);
+    const cwdRe = /(?:cwd|working directory|workspace|工作区|当前目录)\s*[:：=]\s*["'`]?([a-zA-Z]:[\\/][^\r\n"'`<>|*?]+|\/[^\r\n"'`<>|*?]+)/gi;
+    let cm;
+    while ((cm = cwdRe.exec(blob)) && seenSearch.size < 16) addPath(cm[1]);
+    const winRe = /[a-zA-Z]:[\\/][^\s"'`<>()[\]{}|*?,;]+/g;
+    while ((cm = winRe.exec(blob)) && seenSearch.size < 16) addPath(cm[0]);
+  }
+  // 最长前缀优先：若工作区是 C:\...\default-workspace，不要误挂成上层的 C:\Users\...\Documents
+  wsRoots.sort((a, b) => b.length - a.length);
+  return { searchDirs, wsRoots };
+}
+
+function resolveLocalRef(rawSrc, { isImage, searchDirs = [], wsRoots = [] }) {
+  let s = String(rawSrc || '').trim();
+  if (!s) return null;
+  if (s.startsWith('<') && s.endsWith('>')) {
+    s = s.slice(1, -1).trim();
+  } else {
+    const titled = s.match(/^(.+?)\s+(?:"[^"]*"|'[^']*')\s*$/);
+    if (titled) s = titled[1].trim();
+    if (s.startsWith('<') && s.endsWith('>')) s = s.slice(1, -1).trim();
+  }
+  if (!s) return null;
+  if (/^(?:https?:|data:|blob:|mailto:|tel:|javascript:|#)/i.test(s)) return null;
+
+  let hash = '';
+  const isFileUrl = /^file:\/\//i.test(s);
+  const hashIdx = s.indexOf('#');
+  if (hashIdx >= 0) {
+    if (isFileUrl) {
+      hash = s.slice(hashIdx);
+      s = s.slice(0, hashIdx).trim();
+    } else {
+      const noHash = s.slice(0, hashIdx).trim();
+      const rawCand = noHash.split('?')[0].trim();
+      if (rawCand) {
+        hash = s.slice(hashIdx);
+        s = noHash;
+      }
+    }
+  }
+  s = s.split('?')[0].trim();
+  if (!s) return null;
+
+  let candidate = '';
+  if (isFileUrl) {
+    const fixed = s.replace(/^file:\/\/([a-zA-Z]:)/, 'file:///$1');
+    try {
+      candidate = fileURLToPath(fixed);
+    } catch {
+      let rest = fixed.replace(/^file:\/\/\//i, '');
+      try { rest = decodeURIComponent(rest); } catch { /* 保留原样 */ }
+      if (/^\/?[a-zA-Z]:[\\/]/.test(rest)) rest = rest.replace(/^\//, '');
+      else if (process.platform !== 'win32' && !rest.startsWith('/')) rest = '/' + rest;
+      candidate = rest;
+    }
+  } else {
+    if (/%[0-9a-fA-F]{2}/.test(s)) {
+      try { s = decodeURIComponent(s); } catch { /* 保留原样 */ }
+    }
+    candidate = s;
+  }
+  if (/^[a-zA-Z]:\\\\/.test(candidate)) candidate = candidate.replace(/\\{2,}/g, '\\');
+
+  const checkExisting = (p) => {
+    if (!p) return null;
+    try {
+      const abs = path.resolve(p);
+      if (isSensitivePath(abs)) return null;
+      const st = fs.statSync(abs);
+      if (st.isDirectory()) {
+        if (isImage) return null;
+        return wsRoots.some((r) => isWithinDir(r, abs)) ? { abs, isDir: true, ext: '', mime: '' } : null;
+      }
+      if (!st.isFile() || st.size < 0) return null;
+      const ext = path.extname(abs).toLowerCase();
+      if (isImage) {
+        if (!IMAGE_MIME[ext] || st.size === 0 || st.size > MAX_LOCAL_IMAGE_BYTES) return null;
+        return { abs, isDir: false, ext, mime: IMAGE_MIME[ext] };
+      }
+      if (st.size > MAX_LOCAL_FILE_BYTES) return null;
+      return { abs, isDir: false, ext, mime: FILE_MIME[ext] || 'application/octet-stream' };
+    } catch {
+      return null;
+    }
+  };
+
+  if (path.isAbsolute(candidate) || /^[a-zA-Z]:[\\/]/.test(candidate)) {
+    const hit = checkExisting(candidate);
+    return hit ? { ...hit, hash } : null;
+  }
+  for (const dir of searchDirs) {
+    const hit = checkExisting(path.resolve(dir, candidate));
+    if (hit) return { ...hit, hash };
+  }
+  return null;
+}
+
+function hostLocalRef(resolved, origin, wsRoots = []) {
+  const { abs, isDir, ext, mime, hash } = resolved;
+  // 在工作区根目录下优先走 /_ws/<wsToken>/<相对路径>，让 index.html 的相对 js/css/贴图一并可用
+  const wsRoot = wsRoots.find((r) => isWithinDir(r, abs));
+  if (wsRoot) {
+    const { token } = registerLruToken(
+      localWorkspaces,
+      localWorkspaceByKey,
+      normFsKey(wsRoot),
+      () => ({ rootDir: wsRoot }),
+      MAX_LOCAL_WORKSPACES,
+    );
+    const relParts = path.relative(wsRoot, abs).split(/[\\/]+/).filter(Boolean);
+    const relUrl = relParts.map(encodeURIComponent).join('/');
+    const suffix = isDir ? (relUrl ? `${relUrl}/` : '') : relUrl;
+    return `${origin}/_ws/${token}/${suffix}${hash}`;
+  }
+  // 不在任何工作区根目录内：图片走 /_img/，其他文件走 /_file/，仅放行被点名的单个文件本身
+  if (IMAGE_MIME[ext]) {
+    const { token, entry } = registerLruToken(
+      localImages,
+      localImageByKey,
+      normFsKey(abs),
+      () => ({ filePath: abs, ext, mime }),
+      MAX_LOCAL_ASSETS,
+    );
+    entry.filePath = abs;
+    return `${origin}/_img/${token}${entry.ext}${hash}`;
+  }
+  const baseName = path.basename(abs) || 'file';
+  const { token, entry } = registerLruToken(
+    localFiles,
+    localFileByKey,
+    normFsKey(abs),
+    () => ({ filePath: abs, ext, mime, name: baseName }),
+    MAX_LOCAL_ASSETS,
+  );
+  entry.filePath = abs;
+  return `${origin}/_file/${token}/${encodeURIComponent(baseName)}${hash}`;
+}
+
+function buildCodeMask(src, sentPrefix = '') {
+  // 若流式前半截 sentPrefix 留在未闭合围栏或单反引号里，先跳过本段的受保护前缀，
+  // 确保与最终整串 splitCodeSpans() 的代码区间完全对齐。
+  let skipLen = 0;
+  if (sentPrefix) {
+    const parts = splitCodeSpans(sentPrefix);
+    const last = parts[parts.length - 1];
+    if (last && last.code) {
+      if (last.text.startsWith('```') && (last.text.length < 6 || !last.text.endsWith('```'))) {
+        const closeFence = src.indexOf('```');
+        skipLen = closeFence < 0 ? src.length : closeFence + 3;
+      } else if (last.text.startsWith('`') && !last.text.startsWith('```') && (last.text.length === 1 || !last.text.endsWith('`'))) {
+        const nl = src.indexOf('\n');
+        const tick = src.indexOf('`');
+        if (tick >= 0 && (nl < 0 || tick < nl)) skipLen = tick + 1;
+        else if (nl >= 0) skipLen = nl;
+        else skipLen = src.length;
+      }
+    }
+  }
+  const codeRanges = skipLen > 0 ? [[0, skipLen]] : [];
+  let pos = skipLen;
+  for (const p of splitCodeSpans(src.slice(skipLen))) {
+    const end = pos + p.text.length;
+    if (p.code) codeRanges.push([pos, end]);
+    pos = end;
+  }
+  return (idx) => codeRanges.some(([s, e]) => idx >= s && idx < e);
+}
+
+/** 把非代码块里的本地 ![alt](路径) 与 [标题](路径) 转成同源随机 token HTTP URL */
+function rewriteLocalRefs(text, origin, wsCtx = { searchDirs: [], wsRoots: [] }, cache = null, sentPrefix = '') {
+  const src = String(text || '');
+  if (!src || !src.includes('[')) return src;
+  const isInCode = buildCodeMask(src, sentPrefix);
+
+  MD_REF_RE.lastIndex = 0;
+  return src.replace(MD_REF_RE, (full, bang, label, rawSrc, offset) => {
+    const isImage = bang === '!';
+    if (!isImage && !label) return full;
+    // 允许 [`文件名`](路径) 这种标题带反引号的链接，但开头或结尾落在代码段里一律不改写
+    if (isInCode(offset) || isInCode(offset + full.length - 1)) return full;
+    const destStart = offset + bang.length + 1 + label.length + 2;
+    if (isInCode(destStart)) return full;
+
+    const key = rawSrc.trim();
+    const cacheKey = `${isImage ? 'I' : 'L'}:${key}`;
+    if (cache && cache.has(cacheKey)) {
+      const cachedUrl = cache.get(cacheKey);
+      return cachedUrl ? `${bang}[${label}](${cachedUrl})` : full;
+    }
+    const resolved = resolveLocalRef(key, { isImage, ...wsCtx });
+    if (!resolved) {
+      if (cache && !/^(?:https?:|data:|blob:|mailto:|tel:|javascript:|#)/i.test(key)) cache.set(cacheKey, null);
+      return full;
+    }
+    const hostedUrl = hostLocalRef(resolved, origin, wsCtx.wsRoots);
+    if (cache) cache.set(cacheKey, hostedUrl);
+    log(`${isImage ? '🖼 本地图片' : '🔗 本地文件'}转 HTTP: ${resolved.abs} -> ${hostedUrl}`);
+    return `${bang}[${label}](${hostedUrl})`;
+  });
+}
+
+async function serveLocalFile(req, res, filePath, st, mime, cacheControl = 'no-cache') {
+  const headers = {
+    'content-type': mime || 'application/octet-stream',
+    'content-length': st.size,
+    'x-content-type-options': 'nosniff',
+    'cache-control': cacheControl,
+    'access-control-allow-origin': '*',
+  };
+  if (req.method === 'HEAD') {
+    res.writeHead(200, headers);
+    return res.end();
+  }
+  res.writeHead(200, headers);
+  return new Promise((resolve) => {
+    const stream = fs.createReadStream(filePath);
+    stream.on('error', () => {
+      if (!res.writableEnded) res.end();
+      resolve();
+    });
+    res.on('close', () => stream.destroy());
+    stream.pipe(res);
+    stream.on('end', resolve);
+  });
+}
+
+const escapeHtml = (s) => String(s || '')
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+async function renderDirListing(req, res, wsRoot, dirAbs, relSegs) {
+  const entries = await fs.promises.readdir(dirAbs, { withFileTypes: true });
+  const visible = entries
+    .filter((ent) => !isSensitivePath(path.join(dirAbs, ent.name)))
+    .sort((a, b) => (Number(b.isDirectory()) - Number(a.isDirectory())) || a.name.localeCompare(b.name));
+  const title = '/' + relSegs.join('/');
+  const items = [];
+  if (relSegs.length > 0) items.push('<li><a href="../">../</a></li>');
+  for (const ent of visible) {
+    const name = ent.name + (ent.isDirectory() ? '/' : '');
+    const href = encodeURIComponent(ent.name) + (ent.isDirectory() ? '/' : '');
+    items.push(`<li><a href="${href}">${escapeHtml(name)}</a></li>`);
+  }
+  const html = `<!doctype html><meta charset="utf-8"><title>${escapeHtml(title)}</title>`
+    + `<style>body{font:14px/1.6 system-ui,sans-serif;max-width:780px;margin:24px auto;padding:0 16px}a{text-decoration:none}a:hover{text-decoration:underline}li{margin:2px 0}</style>`
+    + `<h3>${escapeHtml(wsRoot)} (${escapeHtml(title)})</h3><ul>${items.join('')}</ul>`;
+  const buf = Buffer.from(html, 'utf8');
+  const headers = {
+    'content-type': 'text/html; charset=utf-8',
+    'content-length': buf.length,
+    'x-content-type-options': 'nosniff',
+    'cache-control': 'no-cache',
+  };
+  res.writeHead(200, headers);
+  return res.end(req.method === 'HEAD' ? undefined : buf);
+}
+
 /** 把 JSON Schema 压缩成简短类型提示（递归最多 3 层），让模型首次调用复杂嵌套工具就能写对 */
 function fmtParamType(s, depth = 0) {
   if (!s || typeof s !== 'object') return '';
@@ -516,7 +963,10 @@ function buildToolBlock(tools) {
     + '\n一次要调用多个工具就写多个 <toolcall> 块。不需要工具时，final_response 直接写正常回答，不要出现 <toolcall>。'
     + '\n严禁在 final_response 里声称你已经写好了文件 / 跑完了命令 —— 你做不到，只有客户端执行 <toolcall> 之后才算数。\n'
     + `\n可用工具（本机执行，调用后客户端会真的跑，结果会回传给你）：\n${defs}\n`
-    + '\n注意：当前接口仅支持纯文本，不支持直接查看图片，请勿调用读取图片类工具。';
+    + '\n注意：当前接口仅支持纯文本，不支持直接查看图片，请勿调用读取图片类工具。'
+    + '\n另外，在最终回答正文里展示或引用已存在的工作区文件或目录时（仅限已知真实路径，不要瞎编不确定路径，也无需自己另起临时 HTTP 文件服务器）：'
+    + '\n- 若要在聊天里直接内嵌显示本地图片/截图（.png/.jpg/.webp/.gif 等），请直接写标准 Markdown 图片语法并带上已知绝对路径（Windows 用正斜杠，如 `![说明](file:///E:/目录/shot.png)`），代理会自动转成本地 HTTP 图片预览地址；'
+    + '\n- 若引用网页、代码、文档等工作区文件或目录（如 index.html、*.mjs），请写成不带 `!` 的标准 Markdown 链接（如 `[index.html](file:///E:/目录/index.html)`），代理会自动转成本地 HTTP 可访问链接（支持同工作区相对资源加载），不要在相对路径前硬加 `./`。';
 }
 
 async function chat({ content, systemRole, signal, onText, onThink, sessionKey, freshSession = false, live, appKey, gate }) {
@@ -858,6 +1308,70 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
+  if ((req.method === 'GET' || req.method === 'HEAD') && (url.pathname.startsWith('/_img/') || url.pathname.startsWith('/_file/') || url.pathname.startsWith('/_ws/'))) {
+    const notFound = () => {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+      return res.end('Not Found');
+    };
+    try {
+      if (url.pathname.startsWith('/_ws/')) {
+        const wm = url.pathname.match(/^\/_ws\/([0-9a-f]{32})(?:(\/.*))?$/i);
+        const wsEntry = wm ? localWorkspaces.get(wm[1].toLowerCase()) : null;
+        if (!wsEntry) return notFound();
+        if (!wm[2]) {
+          res.writeHead(302, { location: `${url.pathname}/` });
+          return res.end();
+        }
+        const rawParts = wm[2].split('/').filter(Boolean);
+        const relSegs = rawParts.map((s) => decodeURIComponent(s));
+        if (relSegs.some((s) => !s || s === '.' || s === '..' || /[\\\0]/.test(s))) return notFound();
+        const candidate = path.resolve(wsEntry.rootDir, ...relSegs);
+        if (!isWithinDir(wsEntry.rootDir, candidate) || isSensitivePath(candidate)) return notFound();
+        const realRoot = await fs.promises.realpath(wsEntry.rootDir);
+        const realTarget = await fs.promises.realpath(candidate);
+        if (!isWithinDir(realRoot, realTarget) || isSensitivePath(realTarget)) return notFound();
+        const st = await fs.promises.stat(realTarget);
+        if (st.isDirectory()) {
+          if (!url.pathname.endsWith('/')) {
+            res.writeHead(302, { location: `${url.pathname}/` });
+            return res.end();
+          }
+          const idxCand = path.join(realTarget, 'index.html');
+          try {
+            const idxReal = await fs.promises.realpath(idxCand);
+            const idxSt = await fs.promises.stat(idxReal);
+            if (isWithinDir(realRoot, idxReal) && idxSt.isFile() && idxSt.size <= MAX_LOCAL_FILE_BYTES) {
+              return serveLocalFile(req, res, idxReal, idxSt, FILE_MIME['.html']);
+            }
+          } catch { /* 无 index.html 时回退到目录浏览页 */ }
+          return renderDirListing(req, res, wsEntry.rootDir, realTarget, relSegs);
+        }
+        if (!st.isFile() || st.size > MAX_LOCAL_FILE_BYTES) return notFound();
+        const ext = path.extname(realTarget).toLowerCase();
+        return serveLocalFile(req, res, realTarget, st, FILE_MIME[ext] || 'application/octet-stream');
+      }
+
+      if (url.pathname.startsWith('/_img/')) {
+        const slug = url.pathname.slice('/_img/'.length);
+        const m = slug.match(/^([0-9a-f]{32})(\.[a-z0-9]+)?$/i);
+        const entry = m ? localImages.get(m[1].toLowerCase()) : null;
+        if (!entry || (m[2] && m[2].toLowerCase() !== entry.ext) || isSensitivePath(entry.filePath)) return notFound();
+        const st = await fs.promises.stat(entry.filePath);
+        if (!st.isFile() || st.size <= 0 || st.size > MAX_LOCAL_IMAGE_BYTES) return notFound();
+        return serveLocalFile(req, res, entry.filePath, st, entry.mime, 'private, max-age=3600');
+      }
+
+      const fm = url.pathname.match(/^\/_file\/([0-9a-f]{32})(?:\/.*)?$/i);
+      const fileEntry = fm ? localFiles.get(fm[1].toLowerCase()) : null;
+      if (!fileEntry || isSensitivePath(fileEntry.filePath)) return notFound();
+      const st = await fs.promises.stat(fileEntry.filePath);
+      if (!st.isFile() || st.size > MAX_LOCAL_FILE_BYTES) return notFound();
+      return serveLocalFile(req, res, fileEntry.filePath, st, fileEntry.mime);
+    } catch {
+      return notFound();
+    }
+  }
+
   if (url.pathname.startsWith('/v1/models/') && req.method === 'GET') {
     const mid = decodeURIComponent(url.pathname.slice('/v1/models/'.length)).trim();
     const resolved = resolveModel(mid);
@@ -894,6 +1408,15 @@ const server = http.createServer(async (req, res) => {
     const reqModel = resolved.model;
     const reqAppKey = resolved.key;
     const msgs = Array.isArray(body.messages) ? body.messages : [];
+    const rawHost = String(req.headers.host || '').trim();
+    const hostHeader = /^[a-z0-9.\-:\[\]]+$/i.test(rawHost) ? rawHost : '';
+    const protoHeader = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    const proto = (protoHeader === 'http' || protoHeader === 'https') ? protoHeader : 'http';
+    const fallbackHost = `${HOST === '0.0.0.0' || HOST === '::' ? '127.0.0.1' : HOST}:${PORT}`;
+    const reqOrigin = `${proto}://${hostHeader || fallbackHost}`;
+    const workspaceDirs = extractWorkspaceContext(msgs);
+    const imgCache = new Map();
+    const rewriteReplyText = (txt, sentPrefix = '') => rewriteLocalRefs(txt, reqOrigin, workspaceDirs, imgCache, sentPrefix);
     const tools = Array.isArray(body.tools) ? body.tools : [];
     const toolChoice = body.tool_choice ?? 'auto';
     const useTools = tools.length > 0 && String(toolChoice) !== 'none';
@@ -1119,8 +1642,18 @@ const server = http.createServer(async (req, res) => {
       }
     };
 
-    // 工具模式下 { 也可能是一段裸 JSON 调用，一并检查
-    const hold = useTools ? /[<`{]/ : /</;
+    // 工具模式下 { 也可能是一段裸 JSON 调用，一并检查；! 和 [ 可能引出本地图片或文件链接，先扣住整段后再重写发布
+    const hold = useTools ? /[<`{!\[]/ : /[<!\[]/;
+    const holdMarkdownRef = (buf, bracketStart) => {
+      const mRef = MD_REF_START_RE.exec(buf);
+      if (mRef) return mRef[0];
+      if (!/[\r\n]/.test(buf) && buf.length <= 720) {
+        const closeBracket = buf.indexOf(']', bracketStart);
+        if (closeBracket === -1 && buf.length <= 202) return '';
+        if (closeBracket !== -1 && closeBracket <= 202 && (buf.length === closeBracket + 1 || buf[closeBracket + 1] === '(')) return '';
+      }
+      return buf[0];
+    };
     const isLikelyTagPrefix = (s) => {
       // 去掉开头 '<' 和紧跟空白，判断是否可能是调用标签或 DSML
       const rest = s.slice(1).replace(/^\s*/, '');
@@ -1147,7 +1680,8 @@ const server = http.createServer(async (req, res) => {
             : REFUSAL_HEAD_RE.test(trimmed);
           const brokeOutPromise = upTo.length >= 200
             || /[？?]/.test(upTo)
-            || /\n\s*[^\s<`{]/.test(upTo);
+            || /\n\s*[^\s<`{!\[]/.test(upTo)
+            || (idx >= 0 && buf.slice(idx).startsWith('!['));
           const brokeOutRefusal = upTo.length >= 450 || /[？?]/.test(upTo);
           if ((looksLikePromise && !brokeOutPromise) || (looksLikeRefusal && !brokeOutRefusal)) return '';
         } else if (idx === -1 && buf.length < 16) {
@@ -1159,6 +1693,14 @@ const server = http.createServer(async (req, res) => {
       if (idx > 0) return buf.slice(0, idx);
 
       const ch = buf[0];
+      if (ch === '!') {
+        if (buf.length < 2) return '';
+        if (buf[1] !== '[') return buf[0];
+        return holdMarkdownRef(buf, 2);
+      }
+      if (ch === '[') {
+        return holdMarkdownRef(buf, 1);
+      }
       if (ch === '`') {
         // 只有三反引号围栏才扣住；行内单反引号直接放行，避免普通 Markdown 卡顿
         if (buf.length < 3) return /^`+$/.test(buf) ? '' : buf[0];
@@ -1230,7 +1772,7 @@ const server = http.createServer(async (req, res) => {
             finalCalls = filterUsableCalls(loose, tools);
           }
         }
-        return { finalCalls, finalText: useTools ? parsed.clean : res.text, shells: useTools ? (parsed.shells || 0) : 0 };
+        return { finalCalls, finalText: rewriteReplyText(useTools ? parsed.clean : res.text), shells: useTools ? (parsed.shells || 0) : 0 };
       };
 
       const callOpts = {
@@ -1246,6 +1788,7 @@ const server = http.createServer(async (req, res) => {
           if (!stream) return;
           markContent();
           pendingText += d;
+          pendingText = rewriteReplyText(pendingText, sentText);
           let safe;
           while ((safe = takeSafe(pendingText))) {
             res.write(`data: ${JSON.stringify(mk({ content: safe }))}\n\n`);
@@ -1490,8 +2033,9 @@ const server = http.createServer(async (req, res) => {
           // 反引号片段原样保留，普通片段只删标签本身 —— 这一段已经判定是「提及」而不是残缺调用，
           // 用 scrubMarkup 会把标记后面跟着的正文一起吃掉
           const scrubbed = scrubTail(pendingText, quoteEnd, sentText);
-          const { text: tail, count } = stripDegenerateShells(scrubbed, tools);
+          const { text: cleanedTail, count } = stripDegenerateShells(scrubbed, tools);
           if (count) log(`⚠ 尾巴里有 ${count} 个退化的工具调用空壳，已剥掉`);
+          const tail = rewriteReplyText(cleanedTail, sentText);
           if (tail) res.write(`data: ${JSON.stringify(mk({ content: tail }))}\n\n`);
         }
       }
