@@ -480,9 +480,11 @@ const MAX_LOCAL_IMAGE_BYTES = 25 * 1024 * 1024;
 const MAX_LOCAL_IMAGES = 500;
 const localImages = new Map();     // token -> { filePath, normKey, ext, mime }
 const localImageByKey = new Map(); // normKey -> token
-const MD_IMG_PATTERN = '!\\[([^\\]\\r\\n]{0,200})\\]\\((<(?:[^>\\r\\n]+)>|(?:[^()\\r\\n]|(?:\\([^()\\r\\n]*\\))){1,500})\\)';
-const MD_IMG_RE = new RegExp(MD_IMG_PATTERN, 'g');
-const MD_IMG_START_RE = new RegExp('^' + MD_IMG_PATTERN);
+const MD_TARGET_GROUP = '([^\\]\\r\\n]{0,200})\\]\\((<(?:[^>\\r\\n]+)>|(?:[^()\\r\\n]|(?:\\([^()\\r\\n]*\\))){1,500})\\)';
+const MD_IMG_RE = new RegExp('!\\[' + MD_TARGET_GROUP, 'g');
+const MD_IMG_START_RE = new RegExp('^!\\[' + MD_TARGET_GROUP);
+const MD_LINK_RE = new RegExp('(?<!!)\\[' + MD_TARGET_GROUP, 'g');
+const MD_LINK_START_RE = new RegExp('^\\[' + MD_TARGET_GROUP);
 
 const normFsKey = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
 
@@ -517,20 +519,34 @@ function isSensitiveImagePath(absPath) {
 }
 
 function extractWorkspaceDirs(msgs) {
-  const dirs = [];
+  const cwdDirs = [];
+  const cwdSeen = new Set();
+  const allDirs = [];
   const seen = new Set();
-  const tryDir = (d) => {
-    if (!d) return;
+  const tryDir = (d, list, set) => {
+    if (!d) return false;
     const cleanD = /^[a-zA-Z]:\\\\/.test(d) ? d.replace(/\\{2,}/g, '\\') : d;
     const key = normFsKey(cleanD);
-    if (seen.has(key) || seen.size >= 16) return;
+    if (set.has(key) || set.size >= 16) return false;
     try {
       const st = fs.statSync(cleanD);
       if (st.isDirectory()) {
-        seen.add(key);
-        dirs.push(cleanD);
+        set.add(key);
+        list.push(cleanD);
+        return true;
       }
     } catch { /* 忽略不存在的路径 */ }
+    return false;
+  };
+  const addCwdDir = (raw) => {
+    if (!raw) return;
+    let clean = String(raw).trim().replace(/[.,;:!?)'"`>\]]+$/, '');
+    if (/^[a-zA-Z]:\\\\/.test(clean)) clean = clean.replace(/\\{2,}/g, '\\');
+    if (!clean) return;
+    try {
+      const abs = path.resolve(clean);
+      tryDir(abs, cwdDirs, cwdSeen);
+    } catch { /* 忽略非法路径 */ }
   };
   const addPath = (raw) => {
     if (!raw || seen.size >= 16) return;
@@ -540,15 +556,17 @@ function extractWorkspaceDirs(msgs) {
     try {
       const abs = path.resolve(clean);
       const st = fs.statSync(abs);
-      if (st.isDirectory()) { tryDir(abs); return; }
-      if (st.isFile()) { tryDir(path.dirname(abs)); return; }
+      if (st.isDirectory()) { tryDir(abs, allDirs, seen); return; }
+      if (st.isFile()) { tryDir(path.dirname(abs), allDirs, seen); return; }
     } catch {
-      tryDir(path.dirname(clean));
+      tryDir(path.dirname(clean), allDirs, seen);
     }
   };
 
   const list = Array.isArray(msgs) ? msgs : [];
-  for (let i = list.length - 1; i >= 0 && seen.size < 16; i--) {
+  const blobs = [];
+  const cwdRe = /(?:cwd|working directory|workspace|工作区|当前目录)\s*[:：=]\s*["'`]?([a-zA-Z]:[\\/][^\r\n"'`<>|*?]+|\/[^\r\n"'`<>|*?]+)/gi;
+  for (let i = list.length - 1; i >= 0; i--) {
     const m = list[i];
     const chunks = [];
     const txt = textOfMsg(m);
@@ -559,49 +577,74 @@ function extractWorkspaceDirs(msgs) {
       }
     }
     const blob = chunks.join('\n').slice(0, 60000);
-    const cwdRe = /(?:cwd|working directory|workspace|工作区|当前目录)\s*[:：=]\s*["'`]?([a-zA-Z]:[\\/][^\r\n"'`<>|*?]+|\/[^\r\n"'`<>|*?]+)/gi;
+    if (!blob) continue;
+    blobs.push(blob);
+    cwdRe.lastIndex = 0;
     let cm;
-    while ((cm = cwdRe.exec(blob)) && seen.size < 16) addPath(cm[1]);
-    const winRe = /[a-zA-Z]:[\\/][^\s"'`<>()[\]{}|*?,;]+/g;
+    while ((cm = cwdRe.exec(blob)) && cwdSeen.size < 16) addCwdDir(cm[1]);
+  }
+  // 真实工作区 cwd 必须排在前面，避免子目录写入后反客为主导致相对路径错位
+  for (const d of cwdDirs) { allDirs.push(d); seen.add(normFsKey(d)); }
+  const winRe = /[a-zA-Z]:[\\/][^\s"'`<>()[\]{}|*?,;]+/g;
+  for (const blob of blobs) {
+    if (seen.size >= 16) break;
+    winRe.lastIndex = 0;
+    let cm;
     while ((cm = winRe.exec(blob)) && seen.size < 16) addPath(cm[0]);
   }
-  return dirs;
+  return { cwdDirs, allDirs };
 }
 
-function resolveLocalImagePath(rawSrc, baseDirs = []) {
+/** 拆解 Markdown 目标里的本地路径（支持 <...>、"title"、file:///、#L行号与 %XX 解码），外链返回 null */
+function parseLocalTarget(rawSrc) {
   let s = String(rawSrc || '').trim();
   if (!s) return null;
+  let titlePart = '';
   if (s.startsWith('<') && s.endsWith('>')) {
     s = s.slice(1, -1).trim();
   } else {
-    const titled = s.match(/^(.+?)\s+(?:"[^"]*"|'[^']*')\s*$/);
-    if (titled) s = titled[1].trim();
+    const titled = s.match(/^(.+?)\s+("[^"]*"|'[^']*')\s*$/);
+    if (titled) {
+      s = titled[1].trim();
+      titlePart = titled[2];
+    }
     if (s.startsWith('<') && s.endsWith('>')) s = s.slice(1, -1).trim();
   }
   if (!s) return null;
   if (/^(?:https?:|data:|blob:|mailto:|tel:|javascript:|#)/i.test(s)) return null;
-  s = s.split('#')[0].split('?')[0].trim();
-  if (!s) return null;
+  const hashIdx = s.search(/[?#]/);
+  const suffix = hashIdx >= 0 ? s.slice(hashIdx) : '';
+  let base = (hashIdx >= 0 ? s.slice(0, hashIdx) : s).trim();
+  if (!base) return null;
 
+  const hasFileScheme = /^file:\/\//i.test(base);
   let candidate = '';
-  if (/^file:\/\//i.test(s)) {
-    const fixed = s.replace(/^file:\/\/([a-zA-Z]:)/, 'file:///$1');
+  if (hasFileScheme) {
+    const fixed = base.replace(/^file:\/\/([a-zA-Z]:)/, 'file:///$1');
     try {
       candidate = fileURLToPath(fixed);
     } catch {
       let rest = fixed.replace(/^file:\/\/\//i, '');
       try { rest = decodeURIComponent(rest); } catch { /* 保留原样 */ }
       if (/^\/?[a-zA-Z]:[\\/]/.test(rest)) rest = rest.replace(/^\//, '');
-      else if (process.platform !== 'win32' && !rest.startsWith('/')) rest = '/' + rest;
+      else if (!rest.startsWith('/')) rest = '/' + rest;
       candidate = rest;
     }
   } else {
-    if (/%[0-9a-fA-F]{2}/.test(s)) {
-      try { s = decodeURIComponent(s); } catch { /* 保留原样 */ }
+    if (/%[0-9a-fA-F]{2}/.test(base)) {
+      try { base = decodeURIComponent(base); } catch { /* 保留原样 */ }
     }
-    candidate = s;
+    candidate = base;
   }
   if (/^[a-zA-Z]:\\\\/.test(candidate)) candidate = candidate.replace(/\\{2,}/g, '\\');
+  if (!candidate) return null;
+  return { candidate, suffix, hasFileScheme, titlePart };
+}
+
+function resolveLocalImagePath(rawSrc, baseDirs = []) {
+  const parsed = parseLocalTarget(rawSrc);
+  if (!parsed) return null;
+  const { candidate } = parsed;
 
   const checkExistingImage = (p) => {
     if (!p) return null;
@@ -688,6 +731,46 @@ function rewriteLocalImages(text, origin, baseDirs = [], cache = null, sentPrefi
   });
 }
 
+/** DSH 等客户端把带 file:/// 的普通链接识别成外链（🌐 图标且点不开）；
+ *  非代码块里的普通 [名称](file:///...) 与工作区内绝对路径统一规范为相对工作区或裸绝对路径，恢复原生可点击文件芯片 */
+function rewriteFileLinks(text, cwdDirs = [], sentPrefix = '') {
+  const src = String(text || '');
+  if (!src || !src.includes('](')) return src;
+  const isInCode = buildCodeMask(src, sentPrefix);
+
+  MD_LINK_RE.lastIndex = 0;
+  return src.replace(MD_LINK_RE, (full, label, rawTarget, offset) => {
+    if (offset === 0 && sentPrefix && sentPrefix.endsWith('!')) return full;
+    if (isInCode(offset) || isInCode(offset + full.length - 1)) return full;
+    const destStart = offset + 1 + label.length + 2;
+    if (isInCode(destStart)) return full;
+
+    const parsed = parseLocalTarget(rawTarget);
+    if (!parsed) return full;
+    const { candidate, suffix, hasFileScheme, titlePart } = parsed;
+    const isAbs = path.isAbsolute(candidate) || /^[a-zA-Z]:[\\/]/.test(candidate);
+    if (!hasFileScheme && !isAbs) return full;
+
+    let abs = candidate;
+    try { abs = path.resolve(candidate); } catch { /* 保留 candidate */ }
+    let nextPath = '';
+    for (const dir of cwdDirs) {
+      const rel = path.relative(dir, abs);
+      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+        nextPath = rel.replace(/\\/g, '/');
+        break;
+      }
+    }
+    if (!nextPath) {
+      if (!hasFileScheme) return full;
+      nextPath = candidate.replace(/\\/g, '/');
+    }
+    const nextDest = `${nextPath}${suffix}`;
+    const wrapped = /[\s()]/.test(nextDest) ? `<${nextDest}>` : nextDest;
+    return `[${label}](${wrapped}${titlePart ? ` ${titlePart}` : ''})`;
+  });
+}
+
 /** 把 JSON Schema 压缩成简短类型提示（递归最多 3 层），让模型首次调用复杂嵌套工具就能写对 */
 function fmtParamType(s, depth = 0) {
   if (!s || typeof s !== 'object') return '';
@@ -758,8 +841,8 @@ function buildToolBlock(tools) {
     + '\n另外，在最终回答里交付、确认或展示内容时（仅限已知真实路径，不要瞎编不确定路径，也不要自己另起临时文件服务器）：'
     + presentHint
     + askUserHint
-    + '\n- 若要在聊天里直接内嵌显示本地图片/截图（.png/.jpg/.webp/.gif 等），请直接写标准 Markdown 图片语法并带上已知路径（Windows 用正斜杠，如 `![说明](file:///E:/目录/shot.png)`），代理会自动转成本地 HTTP 图片预览地址；'
-    + '\n- 若只是顺带在正文里提及普通文件链接，保持标准 `file:///` 链接即可（如 `[index.html](file:///E:/目录/index.html)`），不要在相对路径前硬加 `./`。';
+    + '\n- 若要在聊天里直接内嵌显示本地图片/截图（.png/.jpg/.webp/.gif 等），请直接写标准 Markdown 图片语法并带上已知路径（如 `![说明](shot.png)` 或 `![说明](E:/目录/shot.png)`，Windows 用正斜杠，无需 `file:///`），代理会自动转成本地 HTTP 图片预览地址；'
+    + '\n- 若在正文或表格里提及普通文件，必须写成不含 `file:///` 的 Markdown 链接才能让客户端点击打开（工作区内写相对路径，如 `[index.html](index.html)`、`[src/app.mjs](src/app.mjs)`；工作区外写正斜杠绝对路径，如 `[note.md](E:/目录/note.md)`；严禁加 `file:///` 前缀或 `./`，也不要只用反引号裸包文件名）。';
 }
 
 async function chat({ content, systemRole, signal, onText, onThink, sessionKey, freshSession = false, live, appKey, gate }) {
@@ -1174,9 +1257,13 @@ const server = http.createServer(async (req, res) => {
     const proto = (protoHeader === 'http' || protoHeader === 'https') ? protoHeader : 'http';
     const fallbackHost = `${HOST === '0.0.0.0' || HOST === '::' ? '127.0.0.1' : HOST}:${PORT}`;
     const reqOrigin = `${proto}://${hostHeader || fallbackHost}`;
-    const workspaceDirs = extractWorkspaceDirs(msgs);
+    const workspaceInfo = extractWorkspaceDirs(msgs);
     const imgCache = new Map();
-    const rewriteReplyText = (txt, sentPrefix = '') => rewriteLocalImages(txt, reqOrigin, workspaceDirs, imgCache, sentPrefix);
+    const rewriteReplyText = (txt, sentPrefix = '') => rewriteFileLinks(
+      rewriteLocalImages(txt, reqOrigin, workspaceInfo.allDirs, imgCache, sentPrefix),
+      workspaceInfo.cwdDirs,
+      sentPrefix
+    );
     const tools = Array.isArray(body.tools) ? body.tools : [];
     const toolChoice = body.tool_choice ?? 'auto';
     const useTools = tools.length > 0 && String(toolChoice) !== 'none';
@@ -1402,8 +1489,18 @@ const server = http.createServer(async (req, res) => {
       }
     };
 
-    // 工具模式下 { 也可能是一段裸 JSON 调用，一并检查；! 可能引出本地 ![alt](path) 图片，先扣住整段后再重写发布
-    const hold = useTools ? /[<`{!]/ : /[<!]/;
+    // 工具模式下 { 也可能是一段裸 JSON 调用，一并检查；! 和 [ 可能引出图片或 file:/// 文件链接，先扣住整段后再重写发布
+    const hold = useTools ? /[<`{!\[]/ : /[<!\[]/;
+    const holdMarkdownTarget = (b, minBracket, startRe) => {
+      const m = startRe.exec(b);
+      if (m) return m[0];
+      if (!/[\r\n]/.test(b) && b.length <= 720) {
+        const closeBracket = b.indexOf(']', minBracket);
+        if (closeBracket === -1 && b.length <= 202) return '';
+        if (closeBracket !== -1 && closeBracket <= 202 && (b.length === closeBracket + 1 || b[closeBracket + 1] === '(')) return '';
+      }
+      return b[0];
+    };
     const isLikelyTagPrefix = (s) => {
       // 去掉开头 '<' 和紧跟空白，判断是否可能是调用标签或 DSML
       const rest = s.slice(1).replace(/^\s*/, '');
@@ -1446,14 +1543,10 @@ const server = http.createServer(async (req, res) => {
       if (ch === '!') {
         if (buf.length < 2) return '';
         if (buf[1] !== '[') return buf[0];
-        const mImg = MD_IMG_START_RE.exec(buf);
-        if (mImg) return mImg[0];
-        if (!/[\r\n]/.test(buf) && buf.length <= 720) {
-          const closeBracket = buf.indexOf(']', 2);
-          if (closeBracket === -1 && buf.length <= 202) return '';
-          if (closeBracket !== -1 && closeBracket <= 202 && (buf.length === closeBracket + 1 || buf[closeBracket + 1] === '(')) return '';
-        }
-        return buf[0];
+        return holdMarkdownTarget(buf, 2, MD_IMG_START_RE);
+      }
+      if (ch === '[') {
+        return holdMarkdownTarget(buf, 1, MD_LINK_START_RE);
       }
       if (ch === '`') {
         // 只有三反引号围栏才扣住；行内单反引号直接放行，避免普通 Markdown 卡顿
