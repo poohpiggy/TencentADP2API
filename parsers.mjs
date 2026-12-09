@@ -842,10 +842,23 @@ function stripDegenerateShells(text, tools) {
     cursor = e;
     count++;
   }
-  if (!count) return { text: src, count: 0 };
+  let result = count ? out + src.slice(cursor) : src;
 
-  out += src.slice(cursor);
-  return { text: out.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim(), count };
+  // 模型有时在正文里留下写了一半的调用抬头 {"name": "pwsh", "arguments":，后面直接接人话（真调用已经另写完整），
+  // 没有参数值的抬头不可能是有效调用，直接剥掉
+  const danglingRe = /\{\s*"(?:name|tool)"\s*:\s*"([^"]+)"\s*,\s*"(?:arguments|args|params|parameters|input)"\s*:(?!\s*(?:[{\["]|true\b|false\b|null\b|-?\d))/g;
+  const inlineSpans = inlineCodeSpans(result);
+  let dangling = 0;
+  const stripped = result.replace(danglingRe, (m, nm, offset) => {
+    if (!byName.has(nm)) return m;
+    if (inlineSpans.some(([cs, ce]) => offset >= cs && offset < ce)) return m;
+    dangling++;
+    return '';
+  });
+  if (dangling) { result = stripped; count += dangling; }
+
+  if (!count) return { text: src, count: 0 };
+  return { text: result.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim(), count };
 }
 
 function extractCallsRaw(text, tools) {

@@ -731,6 +731,36 @@ function rewriteLocalImages(text, origin, baseDirs = [], cache = null, sentPrefi
   });
 }
 
+/** DSH 的思考面板把 `$...$` 当 KaTeX 公式渲染，模型思考里写的 PowerShell `$env:MU=...` / `$u=...` 会被成对配成数学斜体「花体字」。
+ *  思考文本只给人看，把代码块/行内代码之外的 `$` 转义成 `\$` 即可原样显示；状态跨流式分片保留（反引号游程可能被切开）。 */
+function createThinkMathEscaper() {
+  let run = 0;        // 当前连续反引号个数（等下一个非反引号字符来了再结算）
+  let fence = false;  // 在三反引号围栏里
+  let inline = 0;     // 在多长的行内代码里（反引号个数），0 表示不在
+  let prev = '';
+  const settle = () => {
+    if (!run) return;
+    if (run >= 3 && !inline) fence = !fence;
+    else if (!fence) {
+      if (!inline) inline = run;
+      else if (inline === run) inline = 0;
+    }
+    run = 0;
+  };
+  return (delta) => {
+    let out = '';
+    for (const ch of String(delta || '')) {
+      if (ch === '`') { run++; out += ch; prev = ch; continue; }
+      settle();
+      if (ch === '\n' && inline) inline = 0;
+      if (ch === '$' && !fence && !inline && prev !== '\\') out += '\\$';
+      else out += ch;
+      prev = ch;
+    }
+    return out;
+  };
+}
+
 /** DSH 等客户端把带 file:/// 的普通链接识别成外链（🌐 图标且点不开）；
  *  非代码块里的普通 [名称](file:///...) 与工作区内绝对路径统一规范为相对工作区或裸绝对路径，恢复原生可点击文件芯片 */
 function rewriteFileLinks(text, cwdDirs = [], sentPrefix = '') {
@@ -1257,6 +1287,7 @@ const server = http.createServer(async (req, res) => {
     const proto = (protoHeader === 'http' || protoHeader === 'https') ? protoHeader : 'http';
     const fallbackHost = `${HOST === '0.0.0.0' || HOST === '::' ? '127.0.0.1' : HOST}:${PORT}`;
     const reqOrigin = `${proto}://${hostHeader || fallbackHost}`;
+    const thinkEscaper = createThinkMathEscaper();
     const workspaceInfo = extractWorkspaceDirs(msgs);
     const imgCache = new Map();
     const rewriteReplyText = (txt, sentPrefix = '') => rewriteFileLinks(
@@ -1651,7 +1682,7 @@ const server = http.createServer(async (req, res) => {
         onThink: (d) => {
           if (!stream) return;
           markContent();
-          res.write(`data: ${JSON.stringify(mk({ reasoning_content: d }))}\n\n`);
+          res.write(`data: ${JSON.stringify(mk({ reasoning_content: thinkEscaper(d) }))}\n\n`);
         },
       };
 
@@ -1891,7 +1922,7 @@ const server = http.createServer(async (req, res) => {
             message: {
               role: 'assistant',
               content: finalCalls.length ? (mergedText || null) : mergedText,
-              ...(result.think ? { reasoning_content: result.think } : {}),
+              ...(result.think ? { reasoning_content: createThinkMathEscaper()(result.think) } : {}),
               ...(finalCalls.length ? { tool_calls: finalCalls } : {}),
             },
             finish_reason: finishReason,
