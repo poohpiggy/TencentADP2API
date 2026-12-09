@@ -160,8 +160,9 @@ function splitAllCodeSpans(text) {
   return segs;
 }
 
-/** 清理正文里的残余外壳：</task_done>、未配对闭合 </toolcall>、调用轮多余空壳/整行标签；
- *  合法的协议提及（如「我会输出 <toolcall> 块」或成对「<toolcall> 和 </toolcall>」）保留 */
+/** 清理正文里的残余外壳：</task_done>、闭合 </toolcall>、调用轮多余空壳/整行标签；
+ *  无属性的裸 <toolcall> 提及（如「我会输出 <toolcall> 块」）保留，闭标签一律剥掉 ——
+ *  正文里出现字面 </toolcall> 没有意义，而「前面有个未配对开标签」会把远处的孤立闭标签误当配对留下。 */
 function stripResidualShellTags(text, hadCalls = false) {
   let segs = splitAllCodeSpans(text).map((seg) => {
     if (seg.code) return seg;
@@ -174,19 +175,10 @@ function stripResidualShellTags(text, hadCalls = false) {
     return { code: false, text: s };
   });
 
-  let openDepth = 0;
   const tagRe = /<\/?tool[\s_-]?call\b[^>]*>/gi;
   segs = segs.map((seg) => {
     if (seg.code) return seg;
-    const s = seg.text.replace(tagRe, (m) => {
-      if (m.startsWith('</')) {
-        if (openDepth > 0) { openDepth--; return m; }
-        return '';
-      }
-      openDepth++;
-      return m;
-    });
-    return { code: false, text: s };
+    return { code: false, text: seg.text.replace(/<\/tool[\s_-]?call\b[^>]*>/gi, '') };
   });
 
   const hasNonCodeContent = segs.some((s) => (

@@ -411,20 +411,15 @@ function findLeftoverMark(text, quoteEnd = -1) {
   return null;
 }
 
-/** 只把残余非提及标签本身删掉（含 </task_done> / </final_response> / <parameter name="success">true、未配对 </toolcall>），保留合法成对提及 */
-function stripTagsOnly(s, state = { open: 0 }) {
+/** 只把残余非提及标签本身删掉（含 </task_done> / </final_response> / <parameter name="success">true、</toolcall>），
+ *  保留无属性的裸 <toolcall> 提及。闭标签一律剥掉：正文里出现字面 </toolcall> 没有意义，
+ *  而「前面有个未配对开标签」会把远处的孤立闭标签误当配对留下。 */
+function stripTagsOnly(s) {
   return stripPlatformWrapperTags(s)
     .replace(/<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML\s*(?:[|｜]\s*){1,2}[^>]*>/gi, '')
     .replace(/<\s*\/?\s*tool[\s_-]?call\b[^>]*\bname\s*=[^>]*>/gi, '')
     .replace(/<\/?\s*(?:tool[\s_-]?name|parameter|invoke|arguments|function_calls)\b[^>]*>/gi, '')
-    .replace(/<\/?tool[\s_-]?call\b[^>]*>/gi, (m) => {
-      if (m.startsWith('</')) {
-        if (state.open > 0) { state.open--; return m; }
-        return '';
-      }
-      state.open++;
-      return m;
-    });
+    .replace(/<\/tool[\s_-]?call\b[^>]*>/gi, '');
 }
 
 /** 已发出去的正文末尾若留着一个未配对的单反引号，说明扣住的尾巴开头是行内代码引用。
@@ -446,18 +441,8 @@ function quotedTailEnd(prefix, text) {
 function scrubTail(text, quoteEnd = -1, sentText = '') {
   const src = String(text || '');
   const head = quoteEnd > 0 ? src.slice(0, quoteEnd) : '';
-  const state = { open: 0 };
-  const tagRe = /<\/?tool[\s_-]?call\b[^>]*>/gi;
-  for (const p of splitCodeSpans(sentText)) {
-    if (p.code) continue;
-    let m;
-    while ((m = tagRe.exec(p.text))) {
-      if (m[0].startsWith('</')) { if (state.open > 0) state.open--; }
-      else state.open++;
-    }
-  }
   const body = splitCodeSpans(src.slice(head.length))
-    .map((p) => (p.code ? p.text : stripTagsOnly(p.text, state)))
+    .map((p) => (p.code ? p.text : stripTagsOnly(p.text)))
     .join('');
   const out = head + body;
   if (out === src) return out;

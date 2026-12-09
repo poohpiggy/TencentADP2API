@@ -157,12 +157,30 @@ JSON 里的参数容器字段名支持：`arguments` / `args` / `params` / `para
 | 行内代码引用**完整调用块**（流式 & 非流式，含同一行连用多个反引号片段） | 不执行、不删示例、不翻转奇偶 | 完整正文原样保留、`tool_calls=[]`（真实上游 `DeepSeek` `235/235` 字、`MiniMax-M4` `209/209` 字、`Kimi` `242/242` 字均完整保留） |
 | 真调用 `write`，参数里带 `` `<toolcall>` `` 与反引号 | 外层跳过、内层保留 | `write` 参数完整写入，不再从 `<toolcall>` 处被 `sanitizeArg` 腰斩（真实上游实测） |
 | 真调用 `write`，参数里带完整 `<toolcall>{"name":"pwsh",...}</toolcall>` | 按外层 JSON 花括号配平切边界，且流式 `emitEarlyStandardCalls` 跳过外层括号内部 | **仅 1 个 `write` 调用**，完整保留内嵌调用文本，不提前截断也不误发第二条 header（真实上游实测） |
-| 裸 `<toolcall>` 提及（后面没有调用体） | 原样保留标签与正文（流式与非流式均不剥壳、不切断后文）；**但孤立闭合 `</toolcall>`、调用轮多余空壳及 `task_done` / `final_response` / `<success>true</success>` 平台外壳会剥除** | 例：`我会输出 <toolcall> 块` 完整保留；多余 `</toolcall>` 或 `</final_response> <success>true</success> </task_done>` 不再漏进聊天正文，仅输出空外壳时自动重试 |
+| 裸 `<toolcall>` 提及（后面没有调用体） | 原样保留标签与正文（流式与非流式均不剥壳、不切断后文）；**闭合 `</toolcall>` 一律剥除**（不管前面有没有未配对的开标签），调用轮多余空壳及 `task_done` / `final_response` / `<success>true</success>` 平台外壳同样剥除 | 例：`我会输出 <toolcall> 块` 完整保留；多余 `</toolcall>` 或 `</final_response> <success>true</success> </task_done>` 不再漏进聊天正文，仅输出空外壳时自动重试 |
 | 真被截断的调用（残缺块） | 丢弃并打出命中片段；若流式已提前发出 `header`，收尾时为被丢弃的调用补闭合并改报 `finish_reason=length` | 保留实时提前显示工具名/路径能力；被截断残余调用发 `{}` / `}` 保底闭合 JSON，且不再误报 `stop` |
 | 工具不在工具表里的完整块 | 仍丢弃，并打出命中片段 | 不变 |
 | 退化空壳（如带 `name=` 的空壳 `<toolcall name="pwsh"></toolcall>`） | 仍剥壳 | 不变 |
 
 另外：**来自合法 JSON 解析出的字符串参数不再过 `sanitizeArg()` 截断**（非 JSON 的 XML / DSML / 伪代码 / `<tool>` 参数照常清洗尾部粘连标记），避免写代码或文档时参数里出现 `<toolcall>`、`DSML`、`<parameter>` 被腰斩。
+
+## 闭合标签一律剥除（2026-12-09）
+
+`stripTagsOnly()`（流式尾巴）与 `stripResidualShellTags()`（`clean`）原先都会**数开闭标签的配对**：前面只要出现过一个未配对的 `<toolcall>` 提及，后面**任意位置**的孤立 `</toolcall>` 都会被当成「配对」保留下来，客户端就看到字面 `</toolcall>`。配对是按计数判的、不看距离，所以隔几百字也算一对 —— `我会输出 <toolcall> 块。…（400 字正文）… 收尾 </toolcall> 完。` 这种就会漏。
+
+现在闭标签一律剥掉，开标签提及照旧保留：正文里出现字面 `</toolcall>` 没有任何意义，而裸 `<toolcall>` 提及要留着是因为模型解释协议时用户得能看到它在说什么。副作用是「`<toolcall> 只是提及 </toolcall>`」这种会变成只剩 `<toolcall>`，少个尾巴、不影响阅读。
+
+**实测**（mock 上游端到端 12 例 + 压力 7 组）：
+
+| | 结果 |
+|---|---|
+| 5 个泄漏用例（未配对提及 + 孤立闭标签，含裸提及夹真调用那种） | 闭标签残留 1 → **0** |
+| 4 个真调用用例（单个 / 两个 / 真调用后跟孤立闭标签 / 裸提及夹真调用） | `finish_reason`、分片数、参数内容**逐字节不变** |
+| 50 个反引号引用、围栏里 50 个引用 | **完全不受影响**（代码片段整段跳过，闭标签在反引号里原样保留） |
+| 压力 7 组（最多 500 开 + 500 闭） | 全部正常返回，最慢 3.9 ms，无抛错 |
+| 28 例解析器新旧对照 | 行为变化仍是 **11 例**，无新增 |
+
+配对计数用的 `state.open` / `openDepth` 与 `scrubTail` 里预扫 `sentText` 的那整段已一并删除（净 −23 行）。
 
 此前 28 例新旧对照与真实上游 `dsh-path-test` 13/13 均已通过；B/C 改动后已通过解析器单元与 mock 端到端（含 11 种格式写法、反引号/嵌套调用、裸 `<toolcall>` 提及 B1/B2/C1/C2）以及真实上游多 Agent 工具调用验证，真调用、围栏块、参数含反引号/内嵌 `<toolcall>` 的真调用，以及裸 `<toolcall>` 提及与截断提前 header 收尾均可正确处理。
 
