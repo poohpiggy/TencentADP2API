@@ -22,7 +22,10 @@ function sanitizeArg(v) {
   }
   s = s.slice(0, cut);
   // 只清已知调用外壳标签，保留代码/HTML/泛型/比较符里的合法 <...>
-  return s.replace(/<\/?\s*(?:tool[\s_-]?call|tool[\s_-]?name|tool|parameter|invoke|arguments|function_calls)\b[^>]*>/gi, '').trim();
+  return s
+    .replace(/<success\b[^>]*>\s*(?:true|false)\s*<\/success>/gi, '')
+    .replace(/<\/?\s*(?:tool[\s_-]?call|tool[\s_-]?name|tool|parameter|invoke|arguments|function_calls|task_done|final_response|success)\b[^>]*>/gi, '')
+    .trim();
 }
 
 function scrubMarkup(s) {
@@ -122,10 +125,72 @@ function findBareCutIndex(text) {
   return cut;
 }
 
-/** 清理残留外壳标签（保留无属性的裸 <toolcall> / </toolcall> 提及） */
+/** 清理残留外壳标签（保留无属性的裸 <toolcall> 提及，但清掉 </task_done> / </final_response> 等平台外壳） */
+function stripPlatformWrapperTags(s) {
+  return String(s || '')
+    .replace(/<parameter\b[^>]*\bname\s*=\s*["']?success["']?[^>]*>\s*(?:true|false)\s*<\/parameter>/gi, '')
+    .replace(/<success\b[^>]*>\s*(?:true|false)\s*<\/success>/gi, '')
+    .replace(/<\/?\s*(?:task_done|final_response)\b[^>]*>/gi, '');
+}
+
 function stripResidualToolTags(seg) {
-  return String(seg || '')
+  return stripPlatformWrapperTags(seg)
     .replace(/<\/?tool[\s_-]?call\b[^>]*\bname\s*=[^>]*>/gi, '');
+}
+
+/** 按反引号行内代码与三反引号围栏切分文本，清理正文残留标签时跳过所有代码片段 */
+function splitAllCodeSpans(text) {
+  const src = String(text || '');
+  const segs = [];
+  const re = /```[\s\S]*?(?:```|$)|`[^`\n]*`?/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(src))) {
+    if (m.index > last) segs.push({ code: false, text: src.slice(last, m.index) });
+    segs.push({ code: true, text: m[0] });
+    last = m.index + m[0].length;
+  }
+  if (last < src.length) segs.push({ code: false, text: src.slice(last) });
+  return segs;
+}
+
+/** 清理正文里的残余外壳：</task_done>、未配对闭合 </toolcall>、调用轮多余空壳/整行标签；
+ *  合法的协议提及（如「我会输出 <toolcall> 块」或成对「<toolcall> 和 </toolcall>」）保留 */
+function stripResidualShellTags(text, hadCalls = false) {
+  let segs = splitAllCodeSpans(text).map((seg) => {
+    if (seg.code) return seg;
+    let s = stripPlatformWrapperTags(seg.text);
+    if (hadCalls) {
+      s = s
+        .replace(/<\s*tool[\s_-]?call\b[^>]*>\s*<\/tool[\s_-]?call\b[^>]*>/gi, '')
+        .replace(/^[ \t]*<\/?tool[\s_-]?call\b[^>]*>[ \t]*$/gmi, '');
+    }
+    return { code: false, text: s };
+  });
+
+  let openDepth = 0;
+  const tagRe = /<\/?tool[\s_-]?call\b[^>]*>/gi;
+  segs = segs.map((seg) => {
+    if (seg.code) return seg;
+    const s = seg.text.replace(tagRe, (m) => {
+      if (m.startsWith('</')) {
+        if (openDepth > 0) { openDepth--; return m; }
+        return '';
+      }
+      openDepth++;
+      return m;
+    });
+    return { code: false, text: s };
+  });
+
+  const hasNonCodeContent = segs.some((s) => (
+    s.code ? s.text.trim() !== '' : s.text.replace(tagRe, '').trim() !== ''
+  ));
+  if (!hasNonCodeContent) return '';
+  return segs.map((s) => s.text).join('')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 /** 模型在行内代码里引用协议（`<toolcall>{"name":...}</toolcall>`）时只是举例，不该被执行 */
@@ -859,8 +924,9 @@ function extractCalls(text, tools) {
   const spans = inlineCodeSpans(text);
   const calls = r.calls.filter((c) => !spans.some(([s, e]) => c._pos >= s && c._pos < e));
   for (const c of calls) { delete c._pos; delete c._span; }
+  const cleaned = stripResidualShellTags(r.clean, calls.length > 0);
   // 空壳可能被 <toolcall> 吃掉（不会漏进正文），所以计数要扫原文
-  return { ...r, calls, clean: stripDegenerateShells(r.clean, tools).text, shells: stripDegenerateShells(text, tools).count };
+  return { ...r, calls, clean: stripDegenerateShells(cleaned, tools).text, shells: stripDegenerateShells(text, tools).count };
 }
 
 export {

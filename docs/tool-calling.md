@@ -157,7 +157,7 @@ JSON 里的参数容器字段名支持：`arguments` / `args` / `params` / `para
 | 行内代码引用**完整调用块**（流式 & 非流式，含同一行连用多个反引号片段） | 不执行、不删示例、不翻转奇偶 | 完整正文原样保留、`tool_calls=[]`（真实上游 `DeepSeek` `235/235` 字、`MiniMax-M4` `209/209` 字、`Kimi` `242/242` 字均完整保留） |
 | 真调用 `write`，参数里带 `` `<toolcall>` `` 与反引号 | 外层跳过、内层保留 | `write` 参数完整写入，不再从 `<toolcall>` 处被 `sanitizeArg` 腰斩（真实上游实测） |
 | 真调用 `write`，参数里带完整 `<toolcall>{"name":"pwsh",...}</toolcall>` | 按外层 JSON 花括号配平切边界，且流式 `emitEarlyStandardCalls` 跳过外层括号内部 | **仅 1 个 `write` 调用**，完整保留内嵌调用文本，不提前截断也不误发第二条 header（真实上游实测） |
-| 裸 `<toolcall>` 提及（后面没有调用体） | 原样保留标签与正文（流式与非流式均不剥壳、不切断后文） | 例：`我会输出 <toolcall> 块` 完整保留，不再被吃成空格 |
+| 裸 `<toolcall>` 提及（后面没有调用体） | 原样保留标签与正文（流式与非流式均不剥壳、不切断后文）；**但孤立闭合 `</toolcall>`、调用轮多余空壳及 `task_done` / `final_response` / `<success>true</success>` 平台外壳会剥除** | 例：`我会输出 <toolcall> 块` 完整保留；多余 `</toolcall>` 或 `</final_response> <success>true</success> </task_done>` 不再漏进聊天正文，仅输出空外壳时自动重试 |
 | 真被截断的调用（残缺块） | 丢弃并打出命中片段；若流式已提前发出 `header`，收尾时为被丢弃的调用补闭合并改报 `finish_reason=length` | 保留实时提前显示工具名/路径能力；被截断残余调用发 `{}` / `}` 保底闭合 JSON，且不再误报 `stop` |
 | 工具不在工具表里的完整块 | 仍丢弃，并打出命中片段 | 不变 |
 | 退化空壳（如带 `name=` 的空壳 `<toolcall name="pwsh"></toolcall>`） | 仍剥壳 | 不变 |

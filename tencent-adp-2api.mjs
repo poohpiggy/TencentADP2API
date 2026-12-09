@@ -143,6 +143,14 @@ const isActionPromiseOnly = (s) => {
   if (/^正在(?:运行|执行|处理|使用|查看)(?:的|在|着)/.test(t)) return false;
   return t.length > 0 && t.length <= 200 && !/[？?]\s*$/.test(t) && PROMISE_START_RE.test(t);
 };
+const REFUSAL_HEAD_CH = /^[本执工所当抱]/;
+const REFUSAL_HEAD_RE = /^(?:本轮(?:未能|无法)|(?:所有|当前)(?:命令|文件|本地|本机|执行)?(?:工具|通道|环境)|执行(?:通道|环境)|工具(?:不存在|不可用|通道)|抱歉[，,！!\s]*(?:本轮|当前|所有|执行|我(?:无法|未能)))/;
+const isToolChannelRefusal = (s) => {
+  const t = String(s || '').trim();
+  if (!t || t.length > 600) return false;
+  return /(?:工具不存在|执行通道不可用|执行环境[^。\n]{0,12}(?:挂了|不可用|失效)|所有[^。\n]{0,16}(?:工具|通道)[^。\n]{0,12}(?:不存在|不可用|失效)|tool\s+does\s+not\s+exist)/i.test(t)
+    && /(?:无法|未能|不可用|挂了|不存在|不能|没有可用|重试)/i.test(t);
+};
 
 const sessions = new Map();
 const sessionTurns = new Map();
@@ -396,12 +404,22 @@ function findLeftoverMark(text, quoteEnd = -1) {
   return null;
 }
 
-/** 只把残余非提及标签本身删掉，不吃后面的正文，也不误删无属性的裸 <toolcall> / </toolcall> 提及 */
-function stripTagsOnly(s) {
+/** 只把残余非提及标签本身删掉（含 </task_done> / </final_response> / <success>true</success>、未配对 </toolcall>），保留合法成对提及 */
+function stripTagsOnly(s, state = { open: 0 }) {
   return String(s || '')
     .replace(/<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML\s*(?:[|｜]\s*){1,2}[^>]*>/gi, '')
     .replace(/<\s*\/?\s*tool[\s_-]?call\b[^>]*\bname\s*=[^>]*>/gi, '')
-    .replace(/<\s*\/?\s*(?:tool[\s_-]?name|parameter|invoke|arguments|function_calls)\b[^>]*>/gi, '');
+    .replace(/<parameter\b[^>]*\bname\s*=\s*["']?success["']?[^>]*>\s*(?:true|false)\s*<\/parameter>/gi, '')
+    .replace(/<success\b[^>]*>\s*(?:true|false)\s*<\/success>/gi, '')
+    .replace(/<\/?\s*(?:tool[\s_-]?name|parameter|invoke|arguments|function_calls|task_done|final_response)\b[^>]*>/gi, '')
+    .replace(/<\/?tool[\s_-]?call\b[^>]*>/gi, (m) => {
+      if (m.startsWith('</')) {
+        if (state.open > 0) { state.open--; return m; }
+        return '';
+      }
+      state.open++;
+      return m;
+    });
 }
 
 /** 已发出去的正文末尾若留着一个未配对的单反引号，说明扣住的尾巴开头是行内代码引用。
@@ -420,13 +438,25 @@ function quotedTailEnd(prefix, text) {
 }
 
 /** 尾巴里属于行内代码的部分原样保留，其余只删标签本身 */
-function scrubTail(text, quoteEnd = -1) {
+function scrubTail(text, quoteEnd = -1, sentText = '') {
   const src = String(text || '');
   const head = quoteEnd > 0 ? src.slice(0, quoteEnd) : '';
+  const state = { open: 0 };
+  const tagRe = /<\/?tool[\s_-]?call\b[^>]*>/gi;
+  for (const p of splitCodeSpans(sentText)) {
+    if (p.code) continue;
+    let m;
+    while ((m = tagRe.exec(p.text))) {
+      if (m[0].startsWith('</')) { if (state.open > 0) state.open--; }
+      else state.open++;
+    }
+  }
   const body = splitCodeSpans(src.slice(head.length))
-    .map((p) => (p.code ? p.text : stripTagsOnly(p.text)))
+    .map((p) => (p.code ? p.text : stripTagsOnly(p.text, state)))
     .join('');
-  return head + body;
+  const out = head + body;
+  if (out === src) return out;
+  return sentText ? out.replace(/[ \t]+\n/g, '\n').trimEnd() : out.trim();
 }
 
 /** 把 JSON Schema 压缩成简短类型提示（递归最多 3 层），让模型首次调用复杂嵌套工具就能写对 */
@@ -478,6 +508,8 @@ function buildToolBlock(tools) {
     + '本平台每轮都会强制你调用 task_done 工具，你写给用户的回复正文，就是 task_done 的 final_response 参数内容。\n'
     + '注意：客户端根本看不见 task_done 调用本身，只接收 final_response 的文本 —— 所以调用 task_done 只是本轮的输出通道，绝对不会提前终止你的外部多轮任务循环；只要 final_response 里写了 <toolcall>，客户端就会在本地执行工具并把结果发回给你开启下一轮。\n'
     + '你没有任何本机权限，也没有下面这些平台函数 —— 它们只能通过 final_response 里的纯文本 <toolcall> 块来调用，由客户端解析后真正执行。\n'
+    + '⚠️ 严禁通过平台原生函数调用去直接调用下方工具名（如 read / edit / write / pwsh / grep / glob / subagent 等）—— 平台原生函数表里只有 task_done，直接调其他工具名一定报错「工具不存在」！\n'
+    + '若执行中遇到平台返回「工具不存在」，说明你刚才错用成了原生函数调用，绝不代表工具真的不可用；严禁再尝试其他原生工具名，也严禁向用户声称「工具不存在 / 执行通道不可用」，请立即改调 task_done 并把 <toolcall> 块写进 final_response 开头！\n'
     + '\n需要调用本机工具时，final_response 必须直接以 <toolcall> 块开头（不要加代码块或别的包装，也不要在前面写「我先…」「正在确认/查看/写入…」等开场白或进度说明）：\n'
     + '<toolcall>\n{"name": "工具名", "arguments": {"参数名": "参数值"}}\n</toolcall>\n'
     + '\n严禁只输出「我先确认/查看/开始搭建…」「正在确认/检查/写入…」之类的准备预告而不附带 <toolcall> —— 只要 final_response 里没有 <toolcall>，客户端就会认为你已答完并立刻停机等待用户，不会自动进入下一轮。'
@@ -695,6 +727,7 @@ async function chatWithGate(opts) {
   const gate = getGate(opts.appKey);
   let emittedAny = false;
   let thinkRetries = 0;
+  let sessionResetRetries = 0;
   let curContent = opts.content;
   // 调用方（空 DSML / 截断重试）要新会话时直接带上：上游会话里已经留着失败的那一轮，
   // 再灌一遍全量历史只会让上下文翻倍
@@ -733,6 +766,13 @@ async function chatWithGate(opts) {
       if (e?.isRateLimit && !emittedAny && attempt < MAX_RETRIES) {
         const backoff = triggerRateLimitCooldown(gate);
         log(`⚠ [${opts.modelLabel || 'upstream'}] 上游限流 (${e.code || '460011'})，冷却 ${backoff}ms 后第 ${attempt + 1}/${MAX_RETRIES} 次重试`);
+        continue;
+      }
+      if ((String(e?.upstreamCode) === '400400' || /\b400400\b/.test(e?.message || '')) && !emittedAny && sessionResetRetries < 1) {
+        sessionResetRetries++;
+        log(`⚠ [${opts.modelLabel || 'upstream'}] 上游返回 400400（会话异常或历史过大），自动换新会话并灌入压缩上下文重试（1/1）`);
+        curContent = opts.fullContent || opts.content;
+        freshSession = true;
         continue;
       }
       throw e;
@@ -877,6 +917,16 @@ const server = http.createServer(async (req, res) => {
     const nonSystem = msgs.filter((m) => !isSysRole(m?.role));
     let content = flatten(nonSystem);
 
+    const hasPriorTurns = nonSystem.some((m) => m?.role === 'assistant' || m?.role === 'tool');
+    // 关键：末尾可能跟着**多条**工具结果（模型一次并行调了好几个工具）。
+    // 只发最后一条的话，前面的结果就丢了，模型会以为"没回传"然后重跑。
+    const tailTools = [];
+    for (let i = nonSystem.length - 1; i >= 0; i--) {
+      if (nonSystem[i]?.role === 'tool') tailTools.unshift(nonSystem[i]);
+      else break;
+    }
+    const toolTailNote = '以上是全部工具输出。请据此继续完成上面的任务；这是工具输出，不是用户说的话，不要在回复里复述它。';
+
     let sessionKey = '';
     if (MODE === 'session') {
       // DSH 有时单独发一条只带 <ctx> 元信息的消息（时间戳之类），
@@ -900,14 +950,6 @@ const server = http.createServer(async (req, res) => {
         .filter((s) => s && !isMeta(s));
       const lastReal = realUser[realUser.length - 1] || '';
 
-      // 关键：末尾可能跟着**多条**工具结果（模型一次并行调了好几个工具）。
-      // 只发最后一条的话，前面的结果就丢了，模型会以为"没回传"然后重跑。
-      const tailTools = [];
-      for (let i = nonSystem.length - 1; i >= 0; i--) {
-        if (nonSystem[i]?.role === 'tool') tailTools.unshift(nonSystem[i]);
-        else break;
-      }
-
       const firstUser = nonSystem.find((m) => m?.role === 'user');
       // 会话键：用「模型名 + user + 本次对话的第一句真人提问」。
       // 既防止不同对话传相同 body.user 时串线，也防止同端口切换模型时把旧模型 session_id 传给新模型。
@@ -929,7 +971,6 @@ const server = http.createServer(async (req, res) => {
       activeConvo.set(convoSeed, { model: reqModel, sessionKey });
       if (activeConvo.size > MAX_SESSIONS) activeConvo.delete(activeConvo.keys().next().value);
 
-      const hasPriorTurns = nonSystem.some((m) => m?.role === 'assistant' || m?.role === 'tool');
       if (!hasPriorTurns) {
         // 新对话首轮丢掉同开头留下的旧会话绑定，防止重新开聊相同提示词时继承上一盘的上下文
         const hadOld = sessions.delete(sessionKey);
@@ -944,9 +985,7 @@ const server = http.createServer(async (req, res) => {
         // 代理重启、会话被淘汰或对话中途切换模型：首轮自动灌入紧凑历史续接上下文
         let seeded = flattenCompact(nonSystem);
         if (seeded) {
-          if (tailTools.length) {
-            seeded += '\n\n以上是全部工具输出。请据此继续完成上面的任务；这是工具输出，不是用户说的话，不要在回复里复述它。';
-          }
+          if (tailTools.length) seeded += `\n\n${toolTailNote}`;
           content = seeded;
           log(switchedFrom
             ? `↻ 对话由 ${switchedFrom} 切换至 ${reqModel}，已自动压缩前文并无缝续传（${content.length} 字）`
@@ -958,13 +997,21 @@ const server = http.createServer(async (req, res) => {
           return `[工具结果 ${i + 1}] 工具：${nm}\n${textOfMsg(m)}`;
         }).join('\n\n');
         content = (lastReal ? `[用户的任务]\n${lastReal}\n\n` : '')
-          + `[工具执行结果]\n${blocks}\n\n`
-          + '以上是全部工具输出。请据此继续完成上面的任务；'
-          + '这是工具输出，不是用户说的话，不要在回复里复述它。';
+          + `[工具执行结果]\n${blocks}\n\n${toolTailNote}`;
       } else if (lastReal) {
         content = lastReal;
       }
     }
+
+    // 多轮会话中上行较短或上下文被平台窗口稀释后，模型容易忘掉文本协议转去原生调 read/pwsh 撞出「工具不存在」；
+    // 后续轮次末尾附一句极短锚点，保住多轮稳定性。
+    const protocolAnchor = (useTools && hasPriorTurns)
+      ? '\n\n[协议提醒：请调用 task_done 并在 final_response 直接以 <toolcall> 块开头调用本机工具，切勿直接原生调用工具名；若平台报「工具不存在」说明错用了原生调用，请立即改回 <toolcall> 文本块。]'
+      : '';
+    if (content && protocolAnchor) content += protocolAnchor;
+    let fullContent = flattenCompact(nonSystem);
+    if (fullContent && tailTools.length) fullContent += `\n\n${toolTailNote}`;
+    if (fullContent && protocolAnchor) fullContent += protocolAnchor;
 
     // 实测：平台不会把 system_role 存进会话，漏发一轮模型就恢复默认人格。
     // 所以每轮都必须发，这里不做"只发一次"的优化。
@@ -1081,13 +1128,13 @@ const server = http.createServer(async (req, res) => {
       if (/^[|｜]/.test(rest)) return true;
       const w = rest.replace(/^\/\s*/, '').toLowerCase();
       if (!w) return true;
-      const stems = ['tool', 'dsml', 'invoke', 'parameter', 'arguments', 'function_calls'];
+      const stems = ['tool', 'dsml', 'invoke', 'parameter', 'arguments', 'function_calls', 'task_done', 'final_response', 'success'];
       return stems.some((k) => k.startsWith(w) || w.startsWith(k));
     };
     const takeSafe = (buf) => {
       const idx = buf.search(hold);
-      // 工具模式下刚开头 200 字内若像「我先确认/正在确认…」行动预告，先暂扣到出现下文或超过 200 字，
-      // 防止只吐一句空话就停机时已把正文流给客户端、失去自动重试机会；普通问答首字不命中则 0 延迟放行。
+      // 工具模式下刚开头若像「我先确认/正在确认…」行动预告，或误称「执行通道不可用 / 工具不存在」的拒答，
+      // 先暂扣到出现下文或超过阈值，防止流给客户端后失去自动重试机会；普通问答首字不命中则 0 延迟放行。
       if (useTools && PROMISE_RETRIES > 0 && !sentText && !holdingPromiseDone) {
         const upTo = idx === -1 ? buf : buf.slice(0, idx);
         const trimmed = upTo.trimStart();
@@ -1095,11 +1142,14 @@ const server = http.createServer(async (req, res) => {
           const looksLikePromise = trimmed.length <= 8
             ? PROMISE_HEAD_CH.test(trimmed)
             : (PROMISE_START_RE.test(trimmed) || (trimmed.length <= 40 && PROMISE_PREFIX_RE.test(trimmed)));
-          const brokeOut = upTo.length >= 200
+          const looksLikeRefusal = trimmed.length <= 8
+            ? REFUSAL_HEAD_CH.test(trimmed)
+            : REFUSAL_HEAD_RE.test(trimmed);
+          const brokeOutPromise = upTo.length >= 200
             || /[？?]/.test(upTo)
             || /\n\s*[^\s<`{]/.test(upTo);
-          if (looksLikePromise && !brokeOut && idx === -1) return '';
-          if (looksLikePromise && !brokeOut && idx > 0) return '';
+          const brokeOutRefusal = upTo.length >= 450 || /[？?]/.test(upTo);
+          if ((looksLikePromise && !brokeOutPromise) || (looksLikeRefusal && !brokeOutRefusal)) return '';
         } else if (idx === -1 && buf.length < 16) {
           return '';
         }
@@ -1123,11 +1173,11 @@ const server = http.createServer(async (req, res) => {
         return buf[0];
       }
       if (ch === '<') {
-        // 明确像工具/DSML 标签就一直扣到结尾（哪怕参数超 800 字也不泄漏）
+        // 明确像工具/DSML/task_done 标签就一直扣到结尾（哪怕参数超 800 字也不泄漏）
         if (isLikelyTagPrefix(buf)) return '';
         // 长度够判断但仍含标记痕迹也扣住，否则放行 '<' 本身继续往后扫描
         if (buf.length < 16) return '';
-        if (/DSML|tool[\s_-]?call|invoke\s+name|parameter\s+name|<\s*(?:[|｜]\s*){2}/i.test(buf.slice(0, 80))) return '';
+        if (/DSML|tool[\s_-]?call|invoke\s+name|parameter\s+name|task_done|final_response|success|<\s*(?:[|｜]\s*){2}/i.test(buf.slice(0, 80))) return '';
         return buf[0];
       }
       return '';
@@ -1185,7 +1235,7 @@ const server = http.createServer(async (req, res) => {
 
       const callOpts = {
         content,
-        fullContent: flattenCompact(nonSystem),
+        fullContent,
         systemRole: systemToSend,
         sessionKey,
         appKey: reqAppKey,
@@ -1226,12 +1276,12 @@ const server = http.createServer(async (req, res) => {
       const retryShellOrMark = async () => {
         if (shellRetried || finalCalls.length || sentText || earlyEmitted.length) return;
         const shellRetry = useTools && shells > 0;
-        const markRetry = useTools && !finalText && /DSML|tool[\s_-]?call|invoke\s+name/i.test(result.text);
+        const markRetry = !finalText && /DSML|tool[\s_-]?call|invoke\s+name|<\/?\s*(?:task_done|final_response)\b|<success\b/i.test(result.text);
         if (!shellRetry && !markRetry) return;
         shellRetried = true;
         log(shellRetry
           ? `⚠ 模型输出了 ${shells} 个退化的工具调用空壳（参数里又套了一层 name/arguments，没有真实参数），自动重试一次`
-          : `⚠ 模型输出了空/残缺工具调用标记（${result.text.length} 字），自动重试一次`);
+          : `⚠ 模型输出了空/残缺外壳或工具标记（${result.text.length} 字），自动重试一次`);
         pendingText = '';
         nextHoldLog = 2000;
         holdingPromiseDone = false;
@@ -1240,31 +1290,46 @@ const server = http.createServer(async (req, res) => {
           ...callOpts,
           content: shellRetry
             ? `${base}\n\n[系统提示：上一轮你输出的工具调用是空壳 —— arguments 里又套了一层 {"name":...,"arguments":...}，里面没有任何真实参数。请严格使用 <toolcall>{"name":"工具名","arguments":{"参数名":"参数值"}}</toolcall> 格式重新输出完整参数，arguments 里直接写工具真正声明的参数名，不要再套一层，也不要留空！]`
-            : `${base}\n\n[系统提示：上一轮你输出了残缺或空的工具调用标记（如空的 DSML），没有提供任何参数。请严格使用 <toolcall>{"name":"工具名","arguments":{"参数名":"参数值"}}</toolcall> 格式重新输出完整参数，不要留空！]`,
+            : `${base}\n\n[系统提示：上一轮你只输出了空/残缺的外壳标记（如空的 DSML、</toolcall>、</final_response> 或 </task_done>），没有提供任何实际回复或工具参数。如果需要调用工具，请直接以 <toolcall>{"name":"工具名","arguments":{"参数名":"参数值"}}</toolcall> 开头输出完整参数；如果无需工具，请直接给出完整最终答复，不要只输出标签！]`,
           freshSession: true,
         });
         ({ finalCalls, finalText, shells } = parseResult(result));
       };
 
-      // 模型在多 Agent 上偶发只回一句「我先确认/正在确认…」却漏放 <toolcall>（客户端会直接停机），
+      // 模型在多 Agent 上偶发只回一句「我先确认/正在确认…」却漏放 <toolcall>，或因误用原生工具名撞出「工具不存在」后误报「执行通道不可用」，
       // 此时开场白已被扣住未流给客户端（或非流式尚未回包），自动在 systemRole 与 content 同时加压换新会话重试。
       const retryActionPromises = async () => {
         const toolNamesHint = allowedToolNames.size ? `可用工具名：${[...allowedToolNames].join('、')}。` : '';
         const mustCallTool = toolChoice === 'required' || (toolChoice && typeof toolChoice === 'object');
-        while (promiseTries < PROMISE_RETRIES && useTools && !finalCalls.length && !sentText && !earlyEmitted.length && isActionPromiseOnly(finalText)) {
+        while (promiseTries < PROMISE_RETRIES && useTools && !finalCalls.length && !sentText && !earlyEmitted.length) {
+          const isPromise = isActionPromiseOnly(finalText);
+          const isRefusal = !isPromise && isToolChannelRefusal(finalText);
+          if (!isPromise && !isRefusal) break;
           promiseTries++;
-          const badPromise = finalText.trim();
-          log(`⚠ 模型只输出了空头行动预告未附 <toolcall>（${finalText.length} 字），自动重试要求直接调用工具（${promiseTries}/${PROMISE_RETRIES}）`);
-          if (stream) res.write(`data: ${JSON.stringify(mk({ reasoning_content: `\n\n[代理提示：模型只输出了行动预告未调用工具，正在自动重试直接执行（${promiseTries}/${PROMISE_RETRIES}）…]\n\n` }))}\n\n`);
+          const badReply = finalText.trim();
+          log(isRefusal
+            ? `⚠ 模型误用原生工具调用撞出「工具不存在」并声称执行通道不可用（${finalText.length} 字），自动重试纠偏（${promiseTries}/${PROMISE_RETRIES}）`
+            : `⚠ 模型只输出了空头行动预告未附 <toolcall>（${finalText.length} 字），自动重试要求直接调用工具（${promiseTries}/${PROMISE_RETRIES}）`);
+          if (stream) {
+            res.write(`data: ${JSON.stringify(mk({
+              reasoning_content: isRefusal
+                ? `\n\n[代理提示：模型误用原生工具名触发「工具不存在」并误报通道不可用，正在纠偏改走 <toolcall> 重试（${promiseTries}/${PROMISE_RETRIES}）…]\n\n`
+                : `\n\n[代理提示：模型只输出了行动预告未调用工具，正在自动重试直接执行（${promiseTries}/${PROMISE_RETRIES}）…]\n\n`,
+            }))}\n\n`);
+          }
           pendingText = '';
           nextHoldLog = 2000;
-          // 重试期间必须继续暂扣开头预告，否则第 1 次重试一吐出同类预告就会写实 sentText，直接卡死第 2 次重试
+          // 重试期间必须继续暂扣开头预告/拒答，否则第 1 次重试一吐出同类内容就会写实 sentText，直接卡死第 2 次重试
           holdingPromiseDone = false;
           const base = callOpts.fullContent || content;
-          const forceRule = `上一轮你的 final_response 只输出了空头预告「${badPromise}」，没有任何 <toolcall>，导致客户端停机等待！`
-            + '本轮严禁再写任何「正在…」「我先…」开场白或进度说明，final_response 第一个字符必须就是 <toolcall>！'
-            + `${toolNamesHint}请直接输出 <toolcall>{"name":"工具名","arguments":{...}}</toolcall> 立即执行`
-            + (mustCallTool ? '！' : '（只有确定完全不需要任何本机工具时，才直接给出完整最终答复，禁止再写行动预告）！');
+          const forceRule = isRefusal
+            ? '上一轮你错误地直接通过平台原生函数调用工具名，导致平台报错「工具不存在」并向用户误报「执行通道不可用」！'
+              + '本机工具完全可用，只是平台函数表里只有 task_done，严禁原生调用 read/pwsh/edit/grep/glob 等工具名！'
+              + `请立刻调用 task_done，并在 final_response 第一个字符就写 <toolcall>{"name":"工具名","arguments":{...}}</toolcall>！${toolNamesHint}`
+            : `上一轮你的 final_response 只输出了空头预告「${badReply}」，没有任何 <toolcall>，导致客户端停机等待！`
+              + '本轮严禁再写任何「正在…」「我先…」开场白或进度说明，final_response 第一个字符必须就是 <toolcall>！'
+              + `${toolNamesHint}请直接输出 <toolcall>{"name":"工具名","arguments":{...}}</toolcall> 立即执行`
+              + (mustCallTool ? '！' : '（只有确定完全不需要任何本机工具时，才直接给出完整最终答复，禁止再写行动预告）！');
           result = await chatWithGate({
             ...callOpts,
             systemRole: systemToSend ? `${systemToSend}\n\n【紧急纠偏】${forceRule}` : `【紧急纠偏】${forceRule}`,
@@ -1424,7 +1489,7 @@ const server = http.createServer(async (req, res) => {
           // 尾巴是原始扣住文本，不走 finalText，所以退化空壳要在这里再剥一次；
           // 反引号片段原样保留，普通片段只删标签本身 —— 这一段已经判定是「提及」而不是残缺调用，
           // 用 scrubMarkup 会把标记后面跟着的正文一起吃掉
-          const scrubbed = scrubTail(pendingText, quoteEnd);
+          const scrubbed = scrubTail(pendingText, quoteEnd, sentText);
           const { text: tail, count } = stripDegenerateShells(scrubbed, tools);
           if (count) log(`⚠ 尾巴里有 ${count} 个退化的工具调用空壳，已剥掉`);
           if (tail) res.write(`data: ${JSON.stringify(mk({ content: tail }))}\n\n`);

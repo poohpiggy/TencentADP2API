@@ -9,6 +9,7 @@
 - **修复**：`quotedTailEnd` / `findLeftoverMark` 在流式末尾同一行出现多段单反引号行内代码时的奇偶配对翻转缺陷（之前曾导致 `MiniMax-M4` 解释协议时尾部 `228` 字被误丢）
 - **修复**：强化空头行动预告防护，解决 `MiniMax-M4` 偶发连续两轮只吐预告停机（首轮预告触发重试后仍吐「正在确认工作目录与本机环境…」却不附 `<toolcall>`）：收紧 `buildToolBlock()` 要求 `final_response` 直接以 `<toolcall>` 开头（禁写前置开场白）；将 `ADP_PROMISE_RETRIES` 默认由 `1` 提高到 `2`（同步更新 [config.example](../config.example) 与 [配置说明](config-and-faq.md)），修复重试前把 `holdingPromiseDone` 置真导致第 1 次重试泄露正文并卡死后续重试的缺陷，重试时在 `systemRole` 与 `content` 同步加压并列出可用工具名；扩充 `PROMISE_START_RE` / `PROMISE_PREFIX_RE` 与 `takeSafe()` 200 字暂扣覆盖「我正在… / 下面我将… / 正在使用/通过/调用…」（排除「正在运行/执行/处理/使用/查看的…」等正常陈述）
 - **修复**：补全上游 `payload.error` 嵌套错误解析（如 `460502` 改为清晰提示「触发腾讯 ADP 平台内容安全审核」而非直接甩出裸 JSON，并同步更新 [配置与故障排查](config-and-faq.md)），同时让 `session` 模式在新对话首轮或中途遇到上游报错 / 超时截断时自动清掉旧会话绑定，避免同开头新对话误继承上一盘上下文或卡死在损坏会话里
+- **修复**：剥除孤立闭合 `</toolcall>` 与平台外壳 `</task_done>` / `</final_response>` / `<success>true|false</success>`（同时保留合法成对/正文提及与代码块示例，仅输出空外壳时自动重试），并在 `buildToolBlock()` 与第 2 轮起请求末尾补充 `[协议提醒]` 锚点、暂扣并纠偏「工具不存在 / 执行通道不可用」幻觉拒答，以及未吐字前遇到 `400400` 时自动换新会话灌入压缩历史无感重试 1 次（同步更新 [工具调用桥接与平台说明](tool-calling.md)）
 - **文档**：[控制台模型配置实测记录](console-config-tests.md) 新增 **`MiniMax-M4` / `DeepSeek-V4.1-Flash` / `Kimi` / `智谱 GLM-5.4`** 四模型横向实测与选型建议；[README](../README.md)、[AppKey 教程](appkey-guide.md)、[配置说明](config-and-faq.md) 与 [工具调用桥接与平台说明](tool-calling.md) 同步更新为 `[models]` 配置写法
 
 ### v1.0.4
