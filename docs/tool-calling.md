@@ -44,7 +44,7 @@ Authorization: Bearer <ADP_API_KEY>
 | 8 | 围栏块：```` ```pwsh\ndir C:\\\n``` ````（`powershell` / `ps` / `shell` 等别名也认） |
 | 9 | `<tool>\ncommand: dir\n</tool>`（参数以 `键: 值` 写在体内） |
 
-JSON 里的参数容器字段名支持：`arguments` / `args` / `params` / `parameters` / `input`；`filterUsableCalls()` 还会按 JSON Schema 纠偏基础标量、`object` 与嵌套 `object[]`（例如 `present.files` 自动兼容字符串数组、单对象未套数组、`file_path`/`desc` 别名，并按 `additionalProperties: false` 清理多余字段）。
+JSON 里的参数容器字段名支持：`arguments` / `args` / `params` / `parameters` / `input`；`filterUsableCalls()` 还会按 JSON Schema 纠偏基础标量、`object` 与多级嵌套 `object[]`（例如 `present.files` 与 `ask_user_question.questions[].options[]` 自动兼容字符串数组、单对象未套数组、顶层拍平与缺失问题 `id` 补全、`file_path`/`prompt`/`desc`/`name` 等常见别名，并按 `additionalProperties: false` 清理多余字段），同时剥离未闭合的 `<parameter name="success">true` 等平台残余外壳。
 
 代理会通过 system 提示**要求模型统一使用第 3 种格式**（温度设为 `0` 时实测几乎 100% 严格遵循），其余写法为兜底容错。
 

@@ -103,9 +103,16 @@ function maskInlineCode(text) {
   return out + src.slice(cursor);
 }
 
+const SUCCESS_WRAPPER_RE = /<parameter\b[^>]*\bname\s*=\s*["']?success["']?[^>]*>\s*(?:true|false)\b(?:\s*<\/parameter\b[^>]*>)?|<success\b[^>]*>\s*(?:true|false)\b(?:\s*<\/success\b[^>]*>)?/gi;
+
+/** 把纯平台 success 外壳替换成等长空格，保留原字符下标给标记扫描器使用 */
+function maskPlatformWrapperTags(s) {
+  return String(s || '').replace(SUCCESS_WRAPPER_RE, (m) => ' '.repeat(m.length));
+}
+
 /** 判定某段文本里是否真的存在残缺工具调用边界，返回应裁切下标，光秃秃的 <toolcall> 提及返回 -1 */
 function findBareCutIndex(text) {
-  const masked = maskInlineCode(text);
+  const masked = maskPlatformWrapperTags(maskInlineCode(text));
   let cut = -1;
   const check = (idx) => { if (idx >= 0 && (cut < 0 || idx < cut)) cut = idx; };
 
@@ -125,11 +132,10 @@ function findBareCutIndex(text) {
   return cut;
 }
 
-/** 清理残留外壳标签（保留无属性的裸 <toolcall> 提及，但清掉 </task_done> / </final_response> 等平台外壳） */
+/** 清理残留外壳标签（保留无属性的裸 <toolcall> 提及，但清掉 </task_done> / </final_response> 及未闭合 success 参数标签） */
 function stripPlatformWrapperTags(s) {
   return String(s || '')
-    .replace(/<parameter\b[^>]*\bname\s*=\s*["']?success["']?[^>]*>\s*(?:true|false)\s*<\/parameter>/gi, '')
-    .replace(/<success\b[^>]*>\s*(?:true|false)\s*<\/success>/gi, '')
+    .replace(SUCCESS_WRAPPER_RE, '')
     .replace(/<\/?\s*(?:task_done|final_response)\b[^>]*>/gi, '');
 }
 
@@ -222,6 +228,8 @@ function coerceObjectArray(arr, itemSchema, skipSanitize) {
   const itemReq = itemSchema?.required || [];
   const strictProps = itemSchema?.additionalProperties === false && Object.keys(itemProps).length > 0;
   const hasPathProp = itemProps.path?.type === 'string';
+  const hasLabelProp = itemProps.label?.type === 'string';
+  const hasQuestionProp = itemProps.question?.type === 'string';
   const out = [];
 
   for (let rawEl of arr) {
@@ -233,33 +241,94 @@ function coerceObjectArray(arr, itemSchema, skipSanitize) {
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) rawEl = parsed;
       }
       if (typeof rawEl === 'string') {
-        if (!hasPathProp) continue;
-        rawEl = { path: skipSanitize ? t : sanitizeArg(t) };
+        const s = skipSanitize ? t : sanitizeArg(t);
+        if (hasPathProp) rawEl = { path: s };
+        else if (hasLabelProp) rawEl = { label: s };
+        else if (hasQuestionProp) rawEl = { question: s };
+        else continue;
       }
     }
     if (!rawEl || typeof rawEl !== 'object' || Array.isArray(rawEl)) continue;
 
     const src = { ...rawEl };
-    if (hasPathProp && typeof src.path !== 'string') {
-      const altPath = src.file_path ?? src.target_file ?? src.filepath;
-      if (typeof altPath === 'string') src.path = altPath;
-    }
-    if (itemProps.description?.type === 'string' && typeof src.description !== 'string' && typeof src.desc === 'string') {
-      src.description = src.desc;
-    }
+    const applyAlias = (target, aliases) => {
+      if (itemProps[target]?.type !== 'string' || typeof src[target] === 'string') return;
+      for (const a of aliases) {
+        if (typeof src[a] === 'string') {
+          src[target] = src[a];
+          delete src[a];
+          break;
+        }
+      }
+    };
+    applyAlias('path', ['file_path', 'target_file', 'filepath']);
+    applyAlias('question', ['prompt', 'title', 'text']);
+    applyAlias('label', ['name', 'title', 'text', 'value']);
+    applyAlias('description', ['desc']);
 
     const cleanEl = {};
     for (const [ek, ev] of Object.entries(src)) {
       if (strictProps && !(ek in itemProps)) continue;
-      let val = (typeof ev === 'string' && !skipSanitize) ? sanitizeArg(ev) : ev;
-      val = coerceScalarType(val, itemProps[ek]?.type);
+      const val = coerceValueBySchema(ev, itemProps[ek], skipSanitize);
       if (val === '' && !itemReq.includes(ek)) continue;
       cleanEl[ek] = val;
     }
-    const ok = itemReq.every((rk) => cleanEl[rk] !== undefined && cleanEl[rk] !== null && String(cleanEl[rk]).trim() !== '');
+    if (itemProps.id?.type === 'string' && itemReq.includes('id') && hasQuestionProp && (cleanEl.id === undefined || String(cleanEl.id).trim() === '') && cleanEl.question) {
+      cleanEl.id = `q${out.length + 1}`;
+    }
+    const ok = itemReq.every((rk) => {
+      const rv = cleanEl[rk];
+      if (rv === undefined || rv === null) return false;
+      if (Array.isArray(rv)) return rv.length > 0;
+      return String(rv).trim() !== '';
+    });
     if (ok) out.push(cleanEl);
   }
   return out;
+}
+
+function coerceValueBySchema(rawVal, schema, skipSanitize) {
+  let val = (typeof rawVal === 'string' && !skipSanitize) ? sanitizeArg(rawVal) : rawVal;
+  const t = schema?.type;
+
+  // 按 schema 纠正类型：模型经常把数字写成字符串（timeoutMs: "30000"），
+  // 客户端会直接报 invalid arguments 拒掉。
+  val = coerceScalarType(val, t);
+
+  // 数组参数：模型常写成字符串（"[]"、"Get-ChildItem ..."），或把 object[] 写成字符串数组 / 单对象
+  if (t === 'array') {
+    if (typeof val === 'string') {
+      const s = val.trim();
+      let done = false;
+      if (s.startsWith('[')) {
+        const p = parseJsonLoose(s);
+        if (Array.isArray(p)) { val = p; done = true; }
+      } else if (s.startsWith('{') && schema?.items?.type === 'object') {
+        const p = parseJsonLoose(s);
+        if (p && typeof p === 'object' && !Array.isArray(p)) { val = [p]; done = true; }
+      }
+      if (!done) {
+        const itemType = schema?.items?.type;
+        const ip = schema?.items?.properties || {};
+        if (!itemType || itemType === 'string' || ip.path || ip.label || ip.question) val = s ? [s] : [];
+      }
+    } else if (val && typeof val === 'object' && !Array.isArray(val) && schema?.items?.type === 'object') {
+      val = [val];
+    }
+    if (Array.isArray(val) && schema?.items?.type === 'object') {
+      val = coerceObjectArray(val, schema.items, skipSanitize);
+    }
+  }
+
+  // 对象参数：模型偶尔把嵌套对象写成 JSON 字符串（"{...}"），自动还原成对象
+  if (t === 'object' && typeof val === 'string') {
+    const s = val.trim();
+    if (s.startsWith('{')) {
+      const p = parseJsonLoose(s);
+      if (p && typeof p === 'object' && !Array.isArray(p)) val = p;
+    }
+  }
+  return val;
 }
 
 function filterUsableCalls(calls, tools) {
@@ -288,7 +357,7 @@ function filterUsableCalls(calls, tools) {
         }
       }
     }
-    // 兼容模型调用 present 这类单必填 object[] 工具时直接把单个文件对象/path 拍平在顶层
+    // 兼容模型调用 present / ask_user_question 这类单必填 object[] 工具时直接把单个对象字段拍平在顶层
     for (const rk of required) {
       if (rk in args || props[rk]?.type !== 'array' || props[rk]?.items?.type !== 'object') continue;
       const itemProps = props[rk].items?.properties || {};
@@ -301,6 +370,19 @@ function filterUsableCalls(calls, tools) {
           if (!(lk in props)) delete rest[lk];
         }
         args = { ...rest, [rk]: [single] };
+      } else if (itemProps.question?.type === 'string' && ('question' in args || 'prompt' in args)) {
+        const single = {
+          ...(args.id !== undefined ? { id: args.id } : {}),
+          question: args.question ?? args.prompt,
+          ...(args.header !== undefined ? { header: args.header } : {}),
+          ...(args.options !== undefined ? { options: args.options } : {}),
+          ...(args.multi_select !== undefined ? { multi_select: args.multi_select } : {}),
+        };
+        const rest = { ...args };
+        for (const lk of ['id', 'question', 'prompt', 'header', 'options', 'multi_select']) {
+          if (!(lk in props)) delete rest[lk];
+        }
+        args = { ...rest, [rk]: [single] };
       }
     }
 
@@ -310,47 +392,7 @@ function filterUsableCalls(calls, tools) {
       if (!(k in props) && def.parameters?.additionalProperties === false) continue;
       // 合法 JSON 界定出来的字段（如 write 的正文、edit 的代码片段）允许含 <toolcall>/DSML 示例，不能一刀截断；
       // 仅对正则切分出来、可能粘连外层标记的非 JSON 参数执行 sanitizeArg。
-      let val = (typeof v === 'string' && !skipSanitize) ? sanitizeArg(v) : v;
-      const propSchema = props[k];
-      const t = propSchema?.type;
-
-      // 按 schema 纠正类型：模型经常把数字写成字符串（timeoutMs: "30000"），
-      // 客户端会直接报 invalid arguments 拒掉。
-      val = coerceScalarType(val, t);
-
-      // 数组参数：模型常写成字符串（"[]"、"Get-ChildItem ..."），或把 object[] 写成字符串数组 / 单对象
-      if (t === 'array') {
-        if (typeof val === 'string') {
-          const s = val.trim();
-          let done = false;
-          if (s.startsWith('[')) {
-            const p = parseJsonLoose(s);
-            if (Array.isArray(p)) { val = p; done = true; }
-          } else if (s.startsWith('{') && propSchema?.items?.type === 'object') {
-            const p = parseJsonLoose(s);
-            if (p && typeof p === 'object' && !Array.isArray(p)) { val = [p]; done = true; }
-          }
-          if (!done) {
-            const itemType = propSchema?.items?.type;
-            if (!itemType || itemType === 'string' || propSchema?.items?.properties?.path) val = s ? [s] : [];
-          }
-        } else if (val && typeof val === 'object' && !Array.isArray(val) && propSchema?.items?.type === 'object') {
-          val = [val];
-        }
-        if (Array.isArray(val) && propSchema?.items?.type === 'object') {
-          val = coerceObjectArray(val, propSchema.items, skipSanitize);
-        }
-      }
-
-      // 对象参数：模型偶尔把嵌套对象写成 JSON 字符串（"{...}"），自动还原成对象
-      if (t === 'object' && typeof val === 'string') {
-        const s = val.trim();
-        if (s.startsWith('{')) {
-          const p = parseJsonLoose(s);
-          if (p && typeof p === 'object' && !Array.isArray(p)) val = p;
-        }
-      }
-
+      const val = coerceValueBySchema(v, props[k], skipSanitize);
       // 可选参数如果是空串，直接去掉，别让客户端拿空值去校验
       if (val === '' && !required.includes(k)) continue;
       cleaned[k] = val;
@@ -1015,6 +1057,8 @@ export {
   extractBareJsonArgs,
   extractCalls,
   stripDegenerateShells,
+  maskPlatformWrapperTags,
+  stripPlatformWrapperTags,
   isInsideInlineCode,
   matchBrace,
 };

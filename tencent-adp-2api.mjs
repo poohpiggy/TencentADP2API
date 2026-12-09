@@ -18,7 +18,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  extractCalls, filterUsableCalls, stripDegenerateShells, isInsideInlineCode, matchBrace,
+  extractCalls, filterUsableCalls, stripDegenerateShells, maskPlatformWrapperTags, stripPlatformWrapperTags, isInsideInlineCode, matchBrace,
 } from './parsers.mjs';
 
 // 自动读取同目录配置文件（按优先级取第一个存在的；不覆盖已有的系统环境变量）
@@ -375,9 +375,11 @@ function splitCodeSpans(s) {
  *  反引号包住的一律不算；光秃秃的 <toolcall> 后面没有调用体也只是提及，不算。 */
 function findLeftoverMark(text, quoteEnd = -1) {
   const src = String(text || '');
-  // 必须先跳过在 sentText 里已打开的那半截行内代码（含闭合反引号），再按成对规则扫描后续片段，否则整行奇偶反相
+  // 仅跳过在 sentText 里已打开的那半截行内代码，并对纯平台 success 外壳先做等长空格屏蔽（不误丢紧跟正文）
   const headLen = quoteEnd > 0 ? quoteEnd : 0;
-  const maskedBody = splitCodeSpans(src.slice(headLen)).map((p) => (p.code ? ' '.repeat(p.text.length) : p.text)).join('');
+  const maskedBody = splitCodeSpans(src.slice(headLen))
+    .map((p) => (p.code ? ' '.repeat(p.text.length) : maskPlatformWrapperTags(p.text)))
+    .join('');
   const masked = ' '.repeat(headLen) + maskedBody;
 
   const hit = (re) => {
@@ -409,14 +411,12 @@ function findLeftoverMark(text, quoteEnd = -1) {
   return null;
 }
 
-/** 只把残余非提及标签本身删掉（含 </task_done> / </final_response> / <success>true</success>、未配对 </toolcall>），保留合法成对提及 */
+/** 只把残余非提及标签本身删掉（含 </task_done> / </final_response> / <parameter name="success">true、未配对 </toolcall>），保留合法成对提及 */
 function stripTagsOnly(s, state = { open: 0 }) {
-  return String(s || '')
+  return stripPlatformWrapperTags(s)
     .replace(/<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML\s*(?:[|｜]\s*){1,2}[^>]*>/gi, '')
     .replace(/<\s*\/?\s*tool[\s_-]?call\b[^>]*\bname\s*=[^>]*>/gi, '')
-    .replace(/<parameter\b[^>]*\bname\s*=\s*["']?success["']?[^>]*>\s*(?:true|false)\s*<\/parameter>/gi, '')
-    .replace(/<success\b[^>]*>\s*(?:true|false)\s*<\/success>/gi, '')
-    .replace(/<\/?\s*(?:tool[\s_-]?name|parameter|invoke|arguments|function_calls|task_done|final_response)\b[^>]*>/gi, '')
+    .replace(/<\/?\s*(?:tool[\s_-]?name|parameter|invoke|arguments|function_calls)\b[^>]*>/gi, '')
     .replace(/<\/?tool[\s_-]?call\b[^>]*>/gi, (m) => {
       if (m.startsWith('</')) {
         if (state.open > 0) { state.open--; return m; }
@@ -727,22 +727,26 @@ function buildToolBlock(tools) {
   if (!tools?.length) return '';
   const fns = tools.map((t) => t.function || t).filter((f) => f?.name);
   const hasPresent = fns.some((f) => f.name === 'present');
+  const hasAskUser = fns.some((f) => f.name === 'ask_user_question');
   const defs = fns.map((fn) => {
     const propsObj = fn.parameters?.properties || {};
     const props = Object.keys(propsObj);
     const req = fn.parameters?.required || [];
     const ps = props.map((k) => `${k}${req.includes(k) ? '' : '?'}${fmtParamType(propsObj[k])}`).join('、');
-    const descLimit = fn.name === 'present' ? 280 : 90;
+    const descLimit = (fn.name === 'present' || fn.name === 'ask_user_question') ? 280 : 90;
     return `- ${fn.name}：${String(fn.description || '').slice(0, descLimit)}${ps ? `（参数：${ps}）` : ''}`;
   }).join('\n');
   const presentHint = hasPresent
     ? '\n- 若产出了给用户查看/打开的成品文件（如 *.html、*.md、*.csv、文档/报告等，每次最多 4 个），强烈建议在最终回答前先在 `final_response` 开头写 `<toolcall>{"name":"present","arguments":{"files":[{"path":"文件路径","description":"简短说明"}]}}</toolcall>` 调用本机 `present` 工具交付成可一键打开的文件卡片（调用 `present` 后客户端会回传结果让你继续写最终总结，不会提前结束任务；无需因怕多一步而跳过 `present`）；'
     : '';
+  const askUserHint = hasAskUser
+    ? '\n- 若确实需要向用户确认关键决策、补充需求或弹出多选按钮卡片，请通过 `<toolcall>{"name":"ask_user_question","arguments":{"questions":[{"id":"q1","question":"具体问题","options":[{"label":"选项1(推荐)","description":"简短说明"},{"label":"选项2"}]}]}}</toolcall>` 调用本机 `ask_user_question`（严禁原生调用平台函数 `ask_user`）。'
+    : '';
   return '\n\n【本机工具调用协议】\n'
     + '本平台每轮都会强制你调用 task_done 工具，你写给用户的回复正文，就是 task_done 的 final_response 参数内容。\n'
     + '注意：客户端根本看不见 task_done 调用本身，只接收 final_response 的文本 —— 所以调用 task_done 只是本轮的输出通道，绝对不会提前终止你的外部多轮任务循环；只要 final_response 里写了 <toolcall>，客户端就会在本地执行工具并把结果发回给你开启下一轮。\n'
     + '你没有任何本机权限，也没有下面这些平台函数 —— 它们只能通过 final_response 里的纯文本 <toolcall> 块来调用，由客户端解析后真正执行。\n'
-    + '⚠️ 严禁通过平台原生函数调用去直接调用下方工具名（如 read / edit / write / pwsh / grep / glob / subagent / present 等）—— 平台原生函数表里只有 task_done，直接调其他工具名一定报错「工具不存在」！\n'
+    + '⚠️ 严禁通过平台原生函数调用去直接调用下方工具名（如 read / edit / write / pwsh / grep / glob / subagent / present / ask_user_question / ask_user 等）—— 绝不能用原生调用替代 `<toolcall>` 文本块！\n'
     + '若执行中遇到平台返回「工具不存在」，说明你刚才错用成了原生函数调用，绝不代表工具真的不可用；严禁再尝试其他原生工具名，也严禁向用户声称「工具不存在 / 执行通道不可用」，请立即改调 task_done 并把 <toolcall> 块写进 final_response 开头！\n'
     + '\n需要调用本机工具时，final_response 必须直接以 <toolcall> 块开头（不要加代码块或别的包装，也不要在前面写「我先…」「正在确认/查看/写入…」等开场白或进度说明）：\n'
     + '<toolcall>\n{"name": "工具名", "arguments": {"参数名": "参数值"}}\n</toolcall>\n'
@@ -751,8 +755,9 @@ function buildToolBlock(tools) {
     + '\n严禁在 final_response 里声称你已经写好了文件 / 跑完了命令 —— 你做不到，只有客户端执行 <toolcall> 之后才算数。\n'
     + `\n可用工具（本机执行，调用后客户端会真的跑，结果会回传给你）：\n${defs}\n`
     + '\n注意：当前接口仅支持纯文本，不支持直接查看图片，请勿调用读取图片类工具。'
-    + '\n另外，在最终回答里交付或展示已存在的工作区文件时（仅限已知真实路径，不要瞎编不确定路径，也不要自己另起临时文件服务器）：'
+    + '\n另外，在最终回答里交付、确认或展示内容时（仅限已知真实路径，不要瞎编不确定路径，也不要自己另起临时文件服务器）：'
     + presentHint
+    + askUserHint
     + '\n- 若要在聊天里直接内嵌显示本地图片/截图（.png/.jpg/.webp/.gif 等），请直接写标准 Markdown 图片语法并带上已知路径（Windows 用正斜杠，如 `![说明](file:///E:/目录/shot.png)`），代理会自动转成本地 HTTP 图片预览地址；'
     + '\n- 若只是顺带在正文里提及普通文件链接，保持标准 `file:///` 链接即可（如 `[index.html](file:///E:/目录/index.html)`），不要在相对路径前硬加 `./`。';
 }
@@ -1569,7 +1574,7 @@ const server = http.createServer(async (req, res) => {
       const retryShellOrMark = async () => {
         if (shellRetried || finalCalls.length || sentText || earlyEmitted.length) return;
         const shellRetry = useTools && shells > 0;
-        const markRetry = !finalText && /DSML|tool[\s_-]?call|invoke\s+name|<\/?\s*(?:task_done|final_response)\b|<success\b/i.test(result.text);
+        const markRetry = !finalText && /DSML|tool[\s_-]?call|invoke\s+name|<\/?\s*(?:task_done|final_response)\b|<success\b|<\s*parameter\b/i.test(result.text);
         if (!shellRetry && !markRetry) return;
         shellRetried = true;
         log(shellRetry
