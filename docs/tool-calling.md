@@ -158,7 +158,7 @@ JSON 里的参数容器字段名支持：`arguments` / `args` / `params` / `para
 | 真调用 `write`，参数里带 `` `<toolcall>` `` 与反引号 | 外层跳过、内层保留 | `write` 参数完整写入，不再从 `<toolcall>` 处被 `sanitizeArg` 腰斩（真实上游实测） |
 | 真调用 `write`，参数里带完整 `<toolcall>{"name":"pwsh",...}</toolcall>` | 按外层 JSON 花括号配平切边界，且流式 `emitEarlyStandardCalls` 跳过外层括号内部 | **仅 1 个 `write` 调用**，完整保留内嵌调用文本，不提前截断也不误发第二条 header（真实上游实测） |
 | 裸 `<toolcall>` 提及（后面没有调用体） | 原样保留标签与正文（流式与非流式均不剥壳、不切断后文）；**闭合 `</toolcall>` 一律剥除**（不管前面有没有未配对的开标签），调用轮多余空壳及 `task_done` / `final_response` / `<success>true</success>` 平台外壳同样剥除 | 例：`我会输出 <toolcall> 块` 完整保留；多余 `</toolcall>` 或 `</final_response> <success>true</success> </task_done>` 不再漏进聊天正文，仅输出空外壳时自动重试 |
-| 真被截断的调用（残缺块） | 丢弃并打出命中片段；若流式已提前发出 `header`，收尾时为被丢弃的调用补闭合并改报 `finish_reason=length` | 保留实时提前显示工具名/路径能力；被截断残余调用发 `{}` / `}` 保底闭合 JSON，且不再误报 `stop` |
+| 真被截断的调用（残缺块） | 丢弃并打出命中片段；若流式已提前发出 `header`，收尾时为被丢弃的调用补 `{}` 并改报 `finish_reason=length` | 保留实时提前显示工具名的能力；**`file_path` 前缀只在整个 JSON 对象花括号配平后才提前发**，所以被截断的调用不会漏出半截路径（2026-12-09 之前会漏成 `{"file_path":"a.txt"}` 这种「有路径没内容」的 write） |
 | 工具不在工具表里的完整块 | 仍丢弃，并打出命中片段 | 不变 |
 | 退化空壳（如带 `name=` 的空壳 `<toolcall name="pwsh"></toolcall>`） | 仍剥壳 | 不变 |
 

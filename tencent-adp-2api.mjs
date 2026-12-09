@@ -129,6 +129,8 @@ const SESSION_MAX_TURNS = Number(ENV.ADP_SESSION_MAX_TURNS ?? 0);
 const PROMISE_RETRIES = Number(ENV.ADP_PROMISE_RETRIES ?? 2);
 // 上游正常收尾（带 usage 或 is_final）却既没吐正文也没吐工具调用时的自动纠偏重试次数（0 = 关闭）
 const EMPTY_RETRIES = Number(ENV.ADP_EMPTY_RETRIES ?? 1);
+// 把思考里代码块/行内代码之外的 $ 转义成 \$，避免 DSH 当 KaTeX 公式渲染成斜体（0 = 关闭，保留原始 $）
+const ESCAPE_THINK_DOLLAR = String(ENV.ADP_ESCAPE_THINK_DOLLAR ?? '1') !== '0';
 const PROMISE_GREET_HEAD = '(?:(?:好的|好(?=[，,！!\\s])|明白(?=[，,。！!\\s])|收到(?=[，,。！!\\s])|没问题(?=[，,。！!\\s])|(?:请)?稍[等候](?:一下)?)[，,。！!\\s]*)*';
 const PROMISE_MODAL = '(?:就|这就|将|会|要|正在|在|需要|准备|打算)';
 const PROMISE_ADV = '(?:先|现在|马上|立刻|接下来|下面|下一步|继续|一起|依次|分别)';
@@ -159,7 +161,10 @@ const isToolChannelRefusal = (s) => {
 
 const sessions = new Map();
 const sessionTurns = new Map();
-const activeConvo = new Map(); // convoSeed -> { model, sessionKey }，记录每段对话当前绑定的模型以防来回切换丢中间轮
+// 会话分支表：convoSeed -> Map<上一句用户提问指纹, { sessionKey, model, continued }>
+// DSH 不发 body.user，会话键只剩「首句提问」一条防线，两个同首句的对话会共用上游 session_id 串线。
+// 同一槽位只允许被续接一次，第二次来的判定为另一条分支、换新会话重新灌压缩历史。
+const convoBranches = new Map();
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
 // 按 AppKey 独立隔离的并发门禁与 460011 退避冷却：
@@ -1272,7 +1277,7 @@ const server = http.createServer(async (req, res) => {
     const proto = (protoHeader === 'http' || protoHeader === 'https') ? protoHeader : 'http';
     const fallbackHost = `${HOST === '0.0.0.0' || HOST === '::' ? '127.0.0.1' : HOST}:${PORT}`;
     const reqOrigin = `${proto}://${hostHeader || fallbackHost}`;
-    const thinkEscaper = createThinkMathEscaper();
+    const thinkEscaper = ESCAPE_THINK_DOLLAR ? createThinkMathEscaper() : (d) => String(d || '');
     const workspaceInfo = extractWorkspaceDirs(msgs);
     const imgCache = new Map();
     const rewriteReplyText = (txt, sentPrefix = '') => rewriteFileLinks(
@@ -1337,35 +1342,49 @@ const server = http.createServer(async (req, res) => {
       const lastReal = realUser[realUser.length - 1] || '';
 
       const firstUser = nonSystem.find((m) => m?.role === 'user');
-      // 会话键：用「模型名 + user + 本次对话的第一句真人提问」。
-      // 既防止不同对话传相同 body.user 时串线，也防止同端口切换模型时把旧模型 session_id 传给新模型。
+      // 对话种子：用「user + 本次对话的第一句真人提问」定位同一段开头。
       const firstRealUser = realUser[0] || '';
       const convoRaw = `${body.user || ''}|${firstRealUser || textOfMsg(firstUser) || 'default'}`;
       const convoSeed = crypto.createHash('sha256').update(convoRaw).digest('hex').slice(0, 16);
-      sessionKey = crypto.createHash('sha256').update(`${reqModel}|${convoRaw}`).digest('hex').slice(0, 16);
 
-      // 如果同一对话中途切换到别的模型：失效旧模型的 session 绑定（避免来回切回时漏掉中间轮），
-      // 随后新模型会因 !sessions.has(sessionKey) 自动触发下方 flattenCompact 紧凑续传，实现无缝交接。
-      const prevConvo = activeConvo.get(convoSeed);
+      // 分支键用「上一句 / 这一句用户提问」的指纹：下一轮拿上一句来查就能接上，且不同分支互不覆盖。
+      const fp = (s) => crypto.createHash('sha256').update(String(s || '')).digest('hex').slice(0, 16);
+      const lastUserFp = fp(realUser[realUser.length - 1] || '');
+      const prevUserFp = fp(realUser.length >= 2 ? realUser[realUser.length - 2] : '');
+
+      let branches = convoBranches.get(convoSeed);
+      if (!branches) { branches = new Map(); convoBranches.set(convoSeed, branches); }
+      if (convoBranches.size > MAX_SESSIONS) convoBranches.delete(convoBranches.keys().next().value);
+
       let switchedFrom = '';
-      if (prevConvo && prevConvo.model !== reqModel) {
-        switchedFrom = prevConvo.model;
-        sessions.delete(prevConvo.sessionKey);
-        sessionTurns.delete(prevConvo.sessionKey);
-      }
-      activeConvo.delete(convoSeed);
-      activeConvo.set(convoSeed, { model: reqModel, sessionKey });
-      if (activeConvo.size > MAX_SESSIONS) activeConvo.delete(activeConvo.keys().next().value);
-
       if (!hasPriorTurns) {
-        // 新对话首轮丢掉同开头留下的旧会话绑定，防止重新开聊相同提示词时继承上一盘的上下文
-        const hadOld = sessions.delete(sessionKey);
-        sessionTurns.delete(sessionKey);
-        if (prevConvo && prevConvo.sessionKey !== sessionKey) {
-          sessions.delete(prevConvo.sessionKey);
-          sessionTurns.delete(prevConvo.sessionKey);
+        // 新对话首轮：永远开新分支（不继承同开头的旧上下文）。若这个开头已经出现过别的对话，
+        // 把新槽位标成「已被续接」，让后来者一律走分支而不是误接上这一条。
+        const seedSeen = branches.size > 0;
+        sessionKey = crypto.createHash('sha256').update(`${reqModel}|${convoRaw}|${crypto.randomBytes(8).toString('hex')}`).digest('hex').slice(0, 16);
+        branches.set(lastUserFp, { sessionKey, model: reqModel, continued: seedSeen });
+        if (seedSeen) log(`↺ 检测到新对话首轮（${reqModel}），同开头已有别的对话，本次走独立分支`);
+      } else {
+        const slot = branches.get(prevUserFp);
+        if (slot && !slot.continued) {
+          // 正常续接：同一段对话的下一轮
+          sessionKey = slot.sessionKey;
+          slot.continued = true;
+          if (slot.model !== reqModel) {
+            // 中途切换模型：失效旧模型的 session 绑定，随后新模型会因 !sessions.has(sessionKey) 自动灌压缩历史续传
+            switchedFrom = slot.model;
+            sessions.delete(sessionKey);
+            sessionTurns.delete(sessionKey);
+            slot.model = reqModel;
+          }
+        } else {
+          // 槽位已被别的对话续接过（或没有）：判定为另一条分支，换新会话重新灌压缩历史
+          sessionKey = crypto.createHash('sha256').update(`${reqModel}|${convoRaw}|${crypto.randomBytes(8).toString('hex')}`).digest('hex').slice(0, 16);
+          log(slot
+            ? `⚠ 同开头已有对话续接过上一句（${reqModel}），本次判定为另一条分支并换新会话续传`
+            : `⚠ 找不到可续接的会话分支（${reqModel}），换新会话续传`);
         }
-        if (hadOld) log(`↺ 检测到新对话首轮（${reqModel}），已重置同开头旧会话绑定`);
+        branches.set(lastUserFp, { sessionKey, model: reqModel, continued: false });
       }
       if (!sessions.has(sessionKey) && hasPriorTurns) {
         // 代理重启、会话被淘汰或对话中途切换模型：首轮自动灌入紧凑历史续接上下文
@@ -1468,9 +1487,11 @@ const server = http.createServer(async (req, res) => {
         const name = m[1];
         if (!allowedToolNames.has(name)) continue;
         const braceStart = m.index + m[0].indexOf('{');
+        let jsonClosed = true;
         if (braceStart >= 0) {
           const end = matchBrace(fullText, braceStart);
-          activeEnd = end > 0 ? end : fullText.length;
+          jsonClosed = end > 0;
+          activeEnd = jsonClosed ? end : fullText.length;
         }
         if (!earlyEmitted[idx]) {
           const callId = 'call_' + crypto.randomBytes(8).toString('hex');
@@ -1480,7 +1501,9 @@ const server = http.createServer(async (req, res) => {
           }))}\n\n`);
         }
         const entry = earlyEmitted[idx];
-        if (!entry.sentPrefix) {
+        // 只有整个 JSON 对象已经配平才提前发 file_path 前缀：上游把调用截断时，半截路径已经流出去就收不回来，
+        // 收尾只能补个 '}' 让 JSON 合法，客户端就拿到一个「有路径没内容」的 write。宁可只提前发工具名。
+        if (!entry.sentPrefix && jsonClosed) {
           const slice = fullText.slice(m.index + m[0].length, m.index + m[0].length + 800);
           const kvRe = /"([A-Za-z_][A-Za-z0-9_]*)"\s*:\s*"((?:\\.|[^"\\]){1,400})"\s*[,}]/g;
           const props = toolPropsByName.get(name) || {};
@@ -1612,7 +1635,7 @@ const server = http.createServer(async (req, res) => {
       }, 15000);
     }
 
-    log(`req model=${reqModel} content=${content.length}字 system=${systemRole.length}字 tools=${tools.length} useTools=${useTools} stream=${stream} ctx=${MODE}`);
+    log(`req model=${reqModel} user=${JSON.stringify(body.user ?? null)} content=${content.length}字 system=${systemRole.length}字 tools=${tools.length} useTools=${useTools} stream=${stream} ctx=${MODE}`);
     log(`  content 预览: ${JSON.stringify(content.slice(0, 180))}`);
     if (ENV.ADP_DUMP_HEADERS === '1') {
       const h = {};
@@ -1907,7 +1930,7 @@ const server = http.createServer(async (req, res) => {
             message: {
               role: 'assistant',
               content: finalCalls.length ? (mergedText || null) : mergedText,
-              ...(result.think ? { reasoning_content: createThinkMathEscaper()(result.think) } : {}),
+              ...(result.think ? { reasoning_content: thinkEscaper(result.think) } : {}),
               ...(finalCalls.length ? { tool_calls: finalCalls } : {}),
             },
             finish_reason: finishReason,
