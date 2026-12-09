@@ -208,6 +208,60 @@ function safePrefix(buf) {
   return '';
 }
 
+function coerceScalarType(val, type) {
+  if ((type === 'number' || type === 'integer') && typeof val === 'string') {
+    const n = Number(val.trim());
+    if (val.trim() !== '' && !Number.isNaN(n)) return type === 'integer' ? Math.trunc(n) : n;
+  }
+  if (type === 'boolean' && typeof val === 'string') return val.trim().toLowerCase() === 'true';
+  return val;
+}
+
+function coerceObjectArray(arr, itemSchema, skipSanitize) {
+  const itemProps = itemSchema?.properties || {};
+  const itemReq = itemSchema?.required || [];
+  const strictProps = itemSchema?.additionalProperties === false && Object.keys(itemProps).length > 0;
+  const hasPathProp = itemProps.path?.type === 'string';
+  const out = [];
+
+  for (let rawEl of arr) {
+    if (typeof rawEl === 'string') {
+      const t = rawEl.trim();
+      if (!t) continue;
+      if (t.startsWith('{')) {
+        const parsed = parseJsonLoose(t);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) rawEl = parsed;
+      }
+      if (typeof rawEl === 'string') {
+        if (!hasPathProp) continue;
+        rawEl = { path: skipSanitize ? t : sanitizeArg(t) };
+      }
+    }
+    if (!rawEl || typeof rawEl !== 'object' || Array.isArray(rawEl)) continue;
+
+    const src = { ...rawEl };
+    if (hasPathProp && typeof src.path !== 'string') {
+      const altPath = src.file_path ?? src.target_file ?? src.filepath;
+      if (typeof altPath === 'string') src.path = altPath;
+    }
+    if (itemProps.description?.type === 'string' && typeof src.description !== 'string' && typeof src.desc === 'string') {
+      src.description = src.desc;
+    }
+
+    const cleanEl = {};
+    for (const [ek, ev] of Object.entries(src)) {
+      if (strictProps && !(ek in itemProps)) continue;
+      let val = (typeof ev === 'string' && !skipSanitize) ? sanitizeArg(ev) : ev;
+      val = coerceScalarType(val, itemProps[ek]?.type);
+      if (val === '' && !itemReq.includes(ek)) continue;
+      cleanEl[ek] = val;
+    }
+    const ok = itemReq.every((rk) => cleanEl[rk] !== undefined && cleanEl[rk] !== null && String(cleanEl[rk]).trim() !== '');
+    if (ok) out.push(cleanEl);
+  }
+  return out;
+}
+
 function filterUsableCalls(calls, tools) {
   const defs = (tools || []).map((t) => t.function || t).filter((f) => f?.name);
   const byName = new Map(defs.map((f) => [f.name, f]));
@@ -234,33 +288,57 @@ function filterUsableCalls(calls, tools) {
         }
       }
     }
+    // 兼容模型调用 present 这类单必填 object[] 工具时直接把单个文件对象/path 拍平在顶层
+    for (const rk of required) {
+      if (rk in args || props[rk]?.type !== 'array' || props[rk]?.items?.type !== 'object') continue;
+      const itemProps = props[rk].items?.properties || {};
+      if (itemProps.path?.type === 'string' && ('path' in args || 'file_path' in args || 'file' in args)) {
+        const single = args.file && typeof args.file === 'object'
+          ? args.file
+          : { path: args.path ?? args.file_path ?? args.file, ...(args.description !== undefined ? { description: args.description } : {}) };
+        const rest = { ...args };
+        for (const lk of ['path', 'file_path', 'file', 'description']) {
+          if (!(lk in props)) delete rest[lk];
+        }
+        args = { ...rest, [rk]: [single] };
+      }
+    }
+
     const skipSanitize = !!(c._trustedJson || unwrappedJson);
     const cleaned = {};
     for (const [k, v] of Object.entries(args)) {
+      if (!(k in props) && def.parameters?.additionalProperties === false) continue;
       // 合法 JSON 界定出来的字段（如 write 的正文、edit 的代码片段）允许含 <toolcall>/DSML 示例，不能一刀截断；
       // 仅对正则切分出来、可能粘连外层标记的非 JSON 参数执行 sanitizeArg。
       let val = (typeof v === 'string' && !skipSanitize) ? sanitizeArg(v) : v;
-      const t = props[k]?.type;
+      const propSchema = props[k];
+      const t = propSchema?.type;
 
       // 按 schema 纠正类型：模型经常把数字写成字符串（timeoutMs: "30000"），
       // 客户端会直接报 invalid arguments 拒掉。
-      if ((t === 'number' || t === 'integer') && typeof val === 'string') {
-        const n = Number(val.trim());
-        if (val.trim() !== '' && !Number.isNaN(n)) val = t === 'integer' ? Math.trunc(n) : n;
-      }
-      if (t === 'boolean' && typeof val === 'string') val = val.trim().toLowerCase() === 'true';
+      val = coerceScalarType(val, t);
 
-      // 数组参数：模型常写成字符串（"[]"、"Get-ChildItem ..."），
-      // Codex 这类客户端会报 "invalid type: string, expected a sequence" 直接拒掉。
-      if (t === 'array' && typeof val === 'string') {
-        const s = val.trim();
-        let done = false;
-        if (s.startsWith('[')) {
-          try { const p = JSON.parse(s); if (Array.isArray(p)) { val = p; done = true; } } catch { /* 不是合法 JSON */ }
+      // 数组参数：模型常写成字符串（"[]"、"Get-ChildItem ..."），或把 object[] 写成字符串数组 / 单对象
+      if (t === 'array') {
+        if (typeof val === 'string') {
+          const s = val.trim();
+          let done = false;
+          if (s.startsWith('[')) {
+            const p = parseJsonLoose(s);
+            if (Array.isArray(p)) { val = p; done = true; }
+          } else if (s.startsWith('{') && propSchema?.items?.type === 'object') {
+            const p = parseJsonLoose(s);
+            if (p && typeof p === 'object' && !Array.isArray(p)) { val = [p]; done = true; }
+          }
+          if (!done) {
+            const itemType = propSchema?.items?.type;
+            if (!itemType || itemType === 'string' || propSchema?.items?.properties?.path) val = s ? [s] : [];
+          }
+        } else if (val && typeof val === 'object' && !Array.isArray(val) && propSchema?.items?.type === 'object') {
+          val = [val];
         }
-        if (!done) {
-          const itemType = props[k]?.items?.type;
-          if (!itemType || itemType === 'string') val = s ? [s] : [];
+        if (Array.isArray(val) && propSchema?.items?.type === 'object') {
+          val = coerceObjectArray(val, propSchema.items, skipSanitize);
         }
       }
 
@@ -268,10 +346,8 @@ function filterUsableCalls(calls, tools) {
       if (t === 'object' && typeof val === 'string') {
         const s = val.trim();
         if (s.startsWith('{')) {
-          try {
-            const p = JSON.parse(s);
-            if (p && typeof p === 'object' && !Array.isArray(p)) val = p;
-          } catch { /* 不是合法 JSON */ }
+          const p = parseJsonLoose(s);
+          if (p && typeof p === 'object' && !Array.isArray(p)) val = p;
         }
       }
 
