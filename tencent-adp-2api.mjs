@@ -128,6 +128,8 @@ const DRAFT_CHARS = Number(ENV.ADP_DRAFT_CHARS ?? 2500);
 const SESSION_MAX_TURNS = Number(ENV.ADP_SESSION_MAX_TURNS ?? 0);
 // 模型只吐一句「我先确认/查看/开始搭建…」或「正在确认/写入…」却漏放 <toolcall> 时的自动重试次数（0 = 关闭）
 const PROMISE_RETRIES = Number(ENV.ADP_PROMISE_RETRIES ?? 2);
+// 上游正常收尾（带 usage 或 is_final）却既没吐正文也没吐工具调用时的自动纠偏重试次数（0 = 关闭）
+const EMPTY_RETRIES = Number(ENV.ADP_EMPTY_RETRIES ?? 1);
 const PROMISE_GREET_HEAD = '(?:(?:好的|好(?=[，,！!\\s])|明白(?=[，,。！!\\s])|收到(?=[，,。！!\\s])|没问题(?=[，,。！!\\s])|(?:请)?稍[等候](?:一下)?)[，,。！!\\s]*)*';
 const PROMISE_MODAL = '(?:就|这就|将|会|要|正在|在|需要|准备|打算)';
 const PROMISE_ADV = '(?:先|现在|马上|立刻|接下来|下面|下一步|继续|一起|依次|分别)';
@@ -1813,6 +1815,7 @@ const server = http.createServer(async (req, res) => {
 
       let shellRetried = false;
       let promiseTries = 0;
+      let emptyRetried = false;
 
       // 模型偶发吐出空的 DSML/toolcall 外壳（没有任何有效参数），未向客户端发过正文/header 前自动重试一次
       // 退化空壳（{"name":"edit","arguments":{"name":"edit","arguments":{}}}）同理：既不是有效调用，剥掉后如果这一轮啥也没产出就重试
@@ -1883,9 +1886,50 @@ const server = http.createServer(async (req, res) => {
         }
       };
 
+      // 上游正常收尾（有 token_stat 或 is_final）却返回 0 正文且 0 工具调用，多半是长对话里模型偶发滑去原生调 edit/read
+      // 被平台吞掉或传了空 final_response；携带思考草稿末尾换新会话纠偏重试 1 次，避免给客户端吐空 stop 无故停机。
+      const retryEmptyReply = async () => {
+        if (EMPTY_RETRIES <= 0 || emptyRetried || finalCalls.length || sentText || earlyEmitted.length) return;
+        if (finalText.trim()) return;
+        if (!(result.usage || result.sawFinal)) return;
+        emptyRetried = true;
+        const toolNamesHint = allowedToolNames.size ? `可用工具名：${[...allowedToolNames].join('、')}。` : '';
+        log(`⚠ 模型正常收尾（usage=${result.usage?.total_tokens || 0}，is_final=${result.sawFinal}）但正文与工具调用均为空（思考 ${result.think.length} 字），自动换新会话纠偏重试（1/1）`);
+        if (stream) {
+          res.write(`data: ${JSON.stringify(mk({
+            reasoning_content: '\n\n[代理提示：模型思考后未输出正文或工具调用（可能误用了平台原生调用或提交了空回复），正在自动纠偏重试（1/1）…]\n\n',
+          }))}\n\n`);
+        }
+        pendingText = '';
+        nextHoldLog = 2000;
+        holdingPromiseDone = false;
+        const base = callOpts.fullContent || content;
+        const draft = result.think ? `\n\n[你刚才已完成的思考草稿末尾]\n${result.think.slice(-DRAFT_CHARS).trim()}` : '';
+        const forceRule = useTools
+          ? '上一轮你思考后直接结束了回复，正文和 <toolcall> 均为空（极可能是误通过平台原生函数调用了工具名，或调用 task_done 时将 final_response 留空）！'
+            + '严禁原生调用 read/edit/write/pwsh 等工具名！请立刻调用 task_done：若需继续操作，在 final_response 第一行直接写 <toolcall>{"name":"工具名","arguments":{...}}</toolcall>；若任务已完成，请给出完整文本答复，严禁留空。'
+            + toolNamesHint
+          : '上一轮你思考后没有输出任何回复正文，请直接给出完整答复。';
+        result = await chatWithGate({
+          ...callOpts,
+          systemRole: useTools
+            ? (systemToSend ? `${systemToSend}\n\n【紧急纠偏】${forceRule}` : `【紧急纠偏】${forceRule}`)
+            : systemToSend,
+          content: `${base}${draft}\n\n[系统提示：${forceRule}]`,
+          freshSession: true,
+        });
+        ({ finalCalls, finalText, shells } = parseResult(result));
+      };
+
       await retryShellOrMark();
       await retryActionPromises();
       await retryShellOrMark();
+      await retryEmptyReply();
+      if (emptyRetried && !finalCalls.length) {
+        await retryShellOrMark();
+        await retryActionPromises();
+        await retryShellOrMark();
+      }
 
       // 工具调用输出过长被上游中途截断（无 usage、无 is_final 收尾帧、未闭合）时，自动要求模型精简为 6000 字内骨架重试一次，
       // 复用已发出的 earlyEmitted header/file_path，让 DSH 无感接续完成任务。
@@ -1917,6 +1961,7 @@ const server = http.createServer(async (req, res) => {
         ({ finalCalls, finalText, shells } = parseResult(result));
         await retryShellOrMark();
         await retryActionPromises();
+        await retryEmptyReply();
       }
 
       // 实测：正常收尾时上游最后一条 reply 帧一定带 is_final=true（可能是 content 为空的收尾帧）；
@@ -1965,21 +2010,24 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      // 单次工具调用输出过长中途被截断（无 token_stat / usage=0）时，
-      // 不能悄悄发空 stop 或残缺工具调用，直接按上游断流报错以便客户端重试或提示用户。
+      // 单次工具调用输出过长中途被截断（无 token_stat / usage=0），或整轮最终既无已流正文、无有效正文也无工具调用时，
+      // 不能假装正常发空 stop（哪怕平台带回了 token_stat 也要报错），直接清会话并报错以便客户端感知。
       const truncatedToolCall = isTruncatedCall(result, finalCalls);
-      if ((!result.text && !finalCalls.length && !result.usage) || truncatedToolCall) {
+      const emptyAll = !finalText.trim() && !finalCalls.length && !sentText && !earlyEmitted.length;
+      if (emptyAll || truncatedToolCall) {
         if (MODE === 'session' && sessionKey) {
           sessions.delete(sessionKey);
           sessionTurns.delete(sessionKey);
         }
         const msg = truncatedToolCall
           ? `上游在工具调用输出到 ${result.text.length} 字时被平台截断（未闭合，无 usage），建议让模型先写骨架再分次 edit 补充`
-          : result.think
-            ? (result.timedOut
-              ? `上游思考 ${result.think.length} 字后超时仍未出正文（无 usage），可发「继续」或精简上下文重试`
-              : `上游思考 ${result.think.length} 字后被平台断流，未输出正文（可能是单轮上下文过大或推理耗时超平台上限，可发「继续」或精简上下文重试）`)
-            : '上游连接异常中断，未返回任何内容';
+          : (result.usage || result.sawFinal)
+            ? `上游思考 ${result.think.length} 字后未输出任何正文或工具调用（可能误用了平台原生工具调用或提交了空回复），可发「继续」重试`
+            : result.think
+              ? (result.timedOut
+                ? `上游思考 ${result.think.length} 字后超时仍未出正文（无 usage），可发「继续」或精简上下文重试`
+                : `上游思考 ${result.think.length} 字后被平台断流，未输出正文（可能是单轮上下文过大或推理耗时超平台上限，可发「继续」或精简上下文重试）`)
+              : '上游连接异常中断，未返回任何内容';
         log(`⚠ ${msg}`);
         if (stream) {
           res.write(`data: ${JSON.stringify({ error: { message: msg, type: 'upstream_error' } })}\n\n`);
