@@ -872,6 +872,23 @@ function buildToolBlock(tools) {
 const normEcho = (s) => String(s || '').replace(/\r\n?/g, '\n').replace(/[ \t]+$/gm, '').trim();
 const isEchoOf = (c, content) => c === content || normEcho(c) === normEcho(content);
 
+/** 平台偶尔把 task_done 的原始调用 JSON（{"success":true,"final_response":"…"}）当正文推回来，
+ *  解出 final_response 的值再给客户端，别把裸 JSON 壳丢出去。
+ *  只认「JSON 对象后面再无内容」的情况 —— 正文里用反引号举例的形状原样保留。 */
+function unwrapTaskDoneJson(s) {
+  const t = String(s || '');
+  for (let i = t.indexOf('{'), n = 0; i >= 0 && n < 20; i = t.indexOf('{', i + 1), n++) {
+    const end = matchBrace(t, i);
+    if (end < 0 || t.slice(end).trim() !== '') continue;
+    let obj;
+    try { obj = JSON.parse(t.slice(i, end)); } catch { continue; }
+    if (obj && typeof obj.final_response === 'string' && obj.success !== undefined) {
+      return t.slice(0, i) + obj.final_response;
+    }
+  }
+  return t;
+}
+
 async function chat({ content, systemRole, signal, onText, onThink, sessionKey, freshSession = false, live, appKey, gate }) {
   let sessionId = crypto.randomBytes(16).toString('hex');
   if (MODE === 'session' && sessionKey) {
@@ -1934,7 +1951,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (!stream) {
-        const mergedText = finalText;
+        const mergedText = unwrapTaskDoneJson(finalText);
         return sendJson(res, 200, {
           id, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: reqModel,
           choices: [{
@@ -1963,7 +1980,7 @@ const server = http.createServer(async (req, res) => {
           const finalN = normTail(finalText);
           if (finalN.length > sentN.length && finalN.startsWith(sentN)) restClean = finalN.slice(sentN.length);
         }
-        if (restClean) res.write(`data: ${JSON.stringify(mk({ content: restClean }))}\n\n`);
+        if (restClean) res.write(`data: ${JSON.stringify(mk({ content: unwrapTaskDoneJson(restClean) }))}\n\n`);
       } else {
         // 行内代码的开头反引号可能已经流给客户端了，配对信息只剩在 sentText 里
         const tailPrefix = sentText.slice(sentText.lastIndexOf('\n') + 1);
@@ -1979,7 +1996,7 @@ const server = http.createServer(async (req, res) => {
           const scrubbed = scrubTail(pendingText, quoteEnd, sentText);
           const { text: cleanedTail, count } = stripDegenerateShells(scrubbed, tools);
           if (count) log(`⚠ 尾巴里有 ${count} 个退化的工具调用空壳，已剥掉`);
-          const tail = rewriteReplyText(cleanedTail, sentText);
+          const tail = rewriteReplyText(unwrapTaskDoneJson(cleanedTail), sentText);
           if (tail) res.write(`data: ${JSON.stringify(mk({ content: tail }))}\n\n`);
         }
       }
