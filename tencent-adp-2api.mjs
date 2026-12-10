@@ -424,11 +424,6 @@ function findLeftoverMark(text, quoteEnd = -1) {
 // 任意形态的 <toolcall> / </toolcall> 标签本身：'<' 与 '/' 后允许空白，属性任意
 const TOOLCALL_TAG_RE = /<\s*\/?\s*tool[\s_-]?call\b[^>]*>/gi;
 
-/** 把 <toolcall> / </toolcall> 标签本身从文本里剥掉，代码块与行内代码原样保留 */
-function stripToolcallTags(s) {
-  return splitCodeSpans(s).map((p) => (p.code ? p.text : p.text.replace(TOOLCALL_TAG_RE, ''))).join('');
-}
-
 /** 只把残余标签本身删掉（含 </task_done> / </final_response> / <parameter name="success">true 与任意形态的 <toolcall> 标签），
  *  不吃标签后面的正文。裸标签是协议标记，漏到聊天窗里就是噪声。 */
 function stripTagsOnly(s) {
@@ -759,29 +754,6 @@ function createThinkMathEscaper() {
       prev = ch;
     }
     return out;
-  };
-}
-
-/** 思考流里的 <toolcall> 标签同样要剥掉，但流式只能见到增量：尾部未闭合的 '<' 先扣住，
- *  免得半个标签先漏出去；收尾再 flush 一次。标签都很短，尾部拖过长还不闭合就只是个小于号，别把思考一直扣着。 */
-function createThinkTagStripper() {
-  let raw = '';
-  let sent = 0;
-  return {
-    push(delta) {
-      raw += String(delta || '');
-      const lt = raw.lastIndexOf('<');
-      const tail = lt > raw.lastIndexOf('>') ? raw.length - lt : 0;
-      const stable = tail > 0 && tail <= 64 && !raw.slice(lt).includes('\n') ? lt : raw.length;
-      const out = stripToolcallTags(raw.slice(0, stable)).slice(sent);
-      sent += out.length;
-      return out;
-    },
-    flush() {
-      const out = stripToolcallTags(raw).slice(sent);
-      sent += out.length;
-      return out;
-    },
   };
 }
 
@@ -1726,13 +1698,6 @@ const server = http.createServer(async (req, res) => {
       log(`  headers: ${JSON.stringify(h)}`);
     }
 
-    const thinkStripper = createThinkTagStripper();
-    const flushThink = () => {
-      if (!stream || res.writableEnded) return;
-      const rest = thinkStripper.flush();
-      if (rest) res.write(`data: ${JSON.stringify(mk({ reasoning_content: thinkEscaper(rest) }))}\n\n`);
-    };
-
     try {
       const parseResult = (res) => {
         const parsed = useTools ? extractCalls(res.text, tools) : { calls: [], clean: res.text };
@@ -1777,8 +1742,7 @@ const server = http.createServer(async (req, res) => {
         onThink: (d) => {
           if (!stream) return;
           markContent();
-          const out = thinkStripper.push(d);
-          if (out) res.write(`data: ${JSON.stringify(mk({ reasoning_content: thinkEscaper(out) }))}\n\n`);
+          res.write(`data: ${JSON.stringify(mk({ reasoning_content: thinkEscaper(d) }))}\n\n`);
         },
       };
 
@@ -2030,7 +1994,6 @@ const server = http.createServer(async (req, res) => {
               : '上游连接异常中断，未返回任何内容';
         log(`⚠ ${msg}`);
         if (stream) {
-          flushThink();
           res.write(`data: ${JSON.stringify({ error: { message: msg, type: 'upstream_error' } })}\n\n`);
           res.write('data: [DONE]\n\n');
           return res.end();
@@ -2047,7 +2010,7 @@ const server = http.createServer(async (req, res) => {
             message: {
               role: 'assistant',
               content: finalCalls.length ? (mergedText || null) : mergedText,
-              ...(result.think ? { reasoning_content: thinkEscaper(stripToolcallTags(result.think)) } : {}),
+              ...(result.think ? { reasoning_content: thinkEscaper(result.think) } : {}),
               ...(finalCalls.length ? { tool_calls: finalCalls } : {}),
             },
             finish_reason: finishReason,
@@ -2128,7 +2091,6 @@ const server = http.createServer(async (req, res) => {
         }))}\n\n`);
       }
 
-      flushThink();
       res.write(`data: ${JSON.stringify({ ...mk({}, finishReason), usage })}\n\n`);
       res.write('data: [DONE]\n\n');
       return res.end();
@@ -2143,7 +2105,6 @@ const server = http.createServer(async (req, res) => {
         ? { message: e.message, type: 'rate_limit_error', code: String(e.code || '460011') }
         : { message: e.message, type: 'upstream_error', code: String(e?.upstreamCode || 'upstream_error') };
       if (stream) {
-        flushThink();
         res.write(`data: ${JSON.stringify({ error: errObj })}\n\n`);
         res.write('data: [DONE]\n\n');
         return res.end();
