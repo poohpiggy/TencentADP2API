@@ -118,6 +118,8 @@ const MAX_CONCURRENT = Number(ENV.ADP_MAX_CONCURRENT ?? 3);
 const MIN_INTERVAL_MS = Number(ENV.ADP_MIN_INTERVAL_MS ?? 350);
 const MAX_RETRIES = Number(ENV.ADP_MAX_RETRIES ?? 4);
 const RETRY_BASE_MS = Number(ENV.ADP_RETRY_BASE_MS ?? 2500);
+// 上游返回 400400（会话异常或历史过大）时换新会话灌压缩历史重试的次数（0 = 关闭）
+const SESSION_RESET_RETRIES = Number(ENV.ADP_SESSION_RESET_RETRIES ?? 1);
 // 工具调用被平台截断后，自动精简重试时要求的单次字数（上限按 4/3 算，默认即 6000～8000）
 const CHUNK_CHARS = Number(ENV.ADP_CHUNK_CHARS ?? 6000);
 const CHUNK_MAX_CHARS = Math.round(CHUNK_CHARS * 4 / 3);
@@ -865,6 +867,11 @@ function buildToolBlock(tools) {
     + '\n- 若在正文或表格里提及普通文件，必须写成不含 `file:///` 的 Markdown 链接才能让客户端点击打开（工作区内写相对路径，如 `[index.html](index.html)`、`[src/app.mjs](src/app.mjs)`；工作区外写正斜杠绝对路径，如 `[note.md](E:/目录/note.md)`；严禁加 `file:///` 前缀或 `./`，也不要只用反引号裸包文件名）。';
 }
 
+/** 回显帧内容判定：容忍平台归一化（CRLF、行尾空白、整体首尾空白）。
+ *  逐字节比会漏判 —— 平台多一个尾空格，整段回显就被当成模型回复流给客户端。 */
+const normEcho = (s) => String(s || '').replace(/\r\n?/g, '\n').replace(/[ \t]+$/gm, '').trim();
+const isEchoOf = (c, content) => c === content || normEcho(c) === normEcho(content);
+
 async function chat({ content, systemRole, signal, onText, onThink, sessionKey, freshSession = false, live, appKey, gate }) {
   let sessionId = crypto.randomBytes(16).toString('hex');
   if (MODE === 'session' && sessionKey) {
@@ -981,7 +988,9 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
         const isEcho = !echoed;
         if (isEcho) echoed = true;
         if (typeof c === 'string' && c) {
-          if (isEcho && c === content) continue;
+          // 回显判定要容忍平台归一化：原先逐字节比，平台只要多一个尾空格或把 \r\n 归一成 \n，
+          // 整段回显就会被当成模型回复流给客户端（实测 24,129 字的历史被灌进聊天窗口）。
+          if (isEcho && isEchoOf(c, content)) continue;
           if (gate) gate.rateLimitStreak = 0;
           text += c;
           onText?.(c, text);
@@ -1071,7 +1080,10 @@ async function chatWithGate(opts) {
   // 默认关闭：实测救场重试在真实长任务上从没成功过，只会白烧一整轮（长任务一轮 5～9 分钟）
   const THINK_RETRIES = Number(ENV.ADP_THINK_RETRIES ?? 0);
   const gate = getGate(opts.appKey);
-  let emittedAny = false;
+  // 正文与思考分开记：思考只是给人看的，重试时重复一段不影响正确性；
+  // 正文一旦流给客户端就不能重试，否则会重复回答。
+  let emittedText = false;
+  let emittedThink = false;
   let thinkRetries = 0;
   let sessionResetRetries = 0;
   let curContent = opts.content;
@@ -1081,8 +1093,8 @@ async function chatWithGate(opts) {
   const wrapped = {
     ...opts,
     gate,
-    onText: (d, full) => { emittedAny = true; opts.onText?.(d, full); },
-    onThink: (d) => { emittedAny = true; opts.onThink?.(d); },
+    onText: (d, full) => { emittedText = true; opts.onText?.(d, full); },
+    onThink: (d) => { emittedThink = true; opts.onThink?.(d); },
   };
 
   for (let attempt = 0; ; attempt++) {
@@ -1090,7 +1102,7 @@ async function chatWithGate(opts) {
     try {
       const res = await chat({ ...wrapped, content: curContent, freshSession });
       // 上游偶发 0 字秒断（既无正文、无思考也无 usage），在未向客户端输出任何内容前自动重试一次
-      if (!res.text && !res.think && !res.usage && !emittedAny && attempt < 1) {
+      if (!res.text && !res.think && !res.usage && !emittedText && !emittedThink && attempt < 1) {
         log(`⚠ [${opts.modelLabel || 'upstream'}] 上游返回空流（0 字无 usage），自动重试一次`);
         continue;
       }
@@ -1109,14 +1121,14 @@ async function chatWithGate(opts) {
       gate.rateLimitStreak = 0;
       return res;
     } catch (e) {
-      if (e?.isRateLimit && !emittedAny && attempt < MAX_RETRIES) {
+      if (e?.isRateLimit && !emittedText && attempt < MAX_RETRIES) {
         const backoff = triggerRateLimitCooldown(gate);
         log(`⚠ [${opts.modelLabel || 'upstream'}] 上游限流 (${e.code || '460011'})，冷却 ${backoff}ms 后第 ${attempt + 1}/${MAX_RETRIES} 次重试`);
         continue;
       }
-      if ((String(e?.upstreamCode) === '400400' || /\b400400\b/.test(e?.message || '')) && !emittedAny && sessionResetRetries < 1) {
+      if ((String(e?.upstreamCode) === '400400' || /\b400400\b/.test(e?.message || '')) && !emittedText && sessionResetRetries < SESSION_RESET_RETRIES) {
         sessionResetRetries++;
-        log(`⚠ [${opts.modelLabel || 'upstream'}] 上游返回 400400（会话异常或历史过大），自动换新会话并灌入压缩上下文重试（1/1）`);
+        log(`⚠ [${opts.modelLabel || 'upstream'}] 上游返回 400400（会话异常或历史过大），自动换新会话并灌入压缩上下文重试（${sessionResetRetries}/${SESSION_RESET_RETRIES}）`);
         curContent = opts.fullContent || opts.content;
         freshSession = true;
         continue;
