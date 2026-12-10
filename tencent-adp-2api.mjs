@@ -163,9 +163,10 @@ const isToolChannelRefusal = (s) => {
 
 const sessions = new Map();
 const sessionTurns = new Map();
-// 会话分支表：convoSeed -> Map<上一句用户提问指纹, { sessionKey, model, continued }>
+// 会话分支表：convoSeed -> [{ count, fp, sessionKey, model, continued }]
 // DSH 不发 body.user，会话键只剩「首句提问」一条防线，两个同首句的对话会共用上游 session_id 串线。
-// 同一槽位只允许被续接一次，第二次来的判定为另一条分支、换新会话重新灌压缩历史。
+// 槽位按「历史状态指纹」存，续接时要求已存状态是当前历史的前缀；同一槽位只允许被续接一次，
+// 第二次来的判定为另一条分支、换新会话重新灌压缩历史。
 const convoBranches = new Map();
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
@@ -1376,44 +1377,61 @@ const server = http.createServer(async (req, res) => {
       const convoRaw = `${body.user || ''}|${firstRealUser || textOfMsg(firstUser) || 'default'}`;
       const convoSeed = crypto.createHash('sha256').update(convoRaw).digest('hex').slice(0, 16);
 
-      // 分支键用「上一句 / 这一句用户提问」的指纹：下一轮拿上一句来查就能接上，且不同分支互不覆盖。
+      // 分支表按「历史状态指纹」查：已存状态必须是当前历史的**前缀**才算同一段对话的延续。
+      // 不能按用户提问查 —— 工具循环里连续几轮只是回传工具结果、用户提问并不推进，
+      // 按提问查会每轮都撞上「已续接」而判定成另一条分支，每轮重灌整段压缩历史。
       const fp = (s) => crypto.createHash('sha256').update(String(s || '')).digest('hex').slice(0, 16);
-      const lastUserFp = fp(realUser[realUser.length - 1] || '');
-      const prevUserFp = fp(realUser.length >= 2 ? realUser[realUser.length - 2] : '');
+      const sigs = nonSystem.map((m) => JSON.stringify([
+        m?.role || '',
+        textOfMsg(m),
+        m?.tool_call_id || '',
+        m?.name || '',
+        (m?.tool_calls || []).map((tc) => `${tc?.function?.name || ''}:${tc?.function?.arguments || ''}`).join('|'),
+      ]));
+      const prefixFp = (n) => fp(sigs.slice(0, n).join('\u0001'));
+      const curFp = prefixFp(sigs.length);
 
-      let branches = convoBranches.get(convoSeed);
-      if (!branches) { branches = new Map(); convoBranches.set(convoSeed, branches); }
+      let slots = convoBranches.get(convoSeed);
+      if (!slots) { slots = []; convoBranches.set(convoSeed, slots); }
       if (convoBranches.size > MAX_SESSIONS) convoBranches.delete(convoBranches.keys().next().value);
+      if (slots.length > 12) slots.splice(0, slots.length - 12);
+
+      const newSessionKey = () => crypto.createHash('sha256')
+        .update(`${reqModel}|${convoRaw}|${crypto.randomBytes(8).toString('hex')}`).digest('hex').slice(0, 16);
+      const matching = slots.filter((s) => s.count <= sigs.length && prefixFp(s.count) === s.fp);
 
       let switchedFrom = '';
       if (!hasPriorTurns) {
-        // 新对话首轮：永远开新分支（不继承同开头的旧上下文）。若这个开头已经出现过别的对话，
-        // 把新槽位标成「已被续接」，让后来者一律走分支而不是误接上这一条。
-        const seedSeen = branches.size > 0;
-        sessionKey = crypto.createHash('sha256').update(`${reqModel}|${convoRaw}|${crypto.randomBytes(8).toString('hex')}`).digest('hex').slice(0, 16);
-        branches.set(lastUserFp, { sessionKey, model: reqModel, continued: seedSeen });
-        if (seedSeen) log(`↺ 检测到新对话首轮（${reqModel}），同开头已有别的对话，本次走独立分支`);
+        // 新对话首轮：永远开新会话（不继承同开头的旧上下文）。若已存在开头状态完全相同的槽位
+        // （另一个同首句的对话），把它和新建的槽位都标成不可续接 —— 两边第 2 轮都会走分支，谁也接不上谁。
+        for (const s of matching) s.continued = true;
+        sessionKey = newSessionKey();
+        slots.push({ count: sigs.length, fp: curFp, sessionKey, model: reqModel, continued: matching.length > 0 });
+        if (matching.length) log(`↺ 检测到新对话首轮（${reqModel}），同开头已有别的对话，本次走独立分支`);
       } else {
-        const slot = branches.get(prevUserFp);
-        if (slot && !slot.continued) {
-          // 正常续接：同一段对话的下一轮
-          sessionKey = slot.sessionKey;
-          slot.continued = true;
-          if (slot.model !== reqModel) {
+        // 续接要求：槽位未被续接过，且当前历史比槽位存的时候**更长**。
+        // 「更长」这条是关键 —— 两个开头相同的对话如果在某一轮历史逐字节相同，光看状态分不出谁是谁，
+        // 但同一长度的第二次到达必然是另一条对话，不能接上第一个的 session。
+        // 工具循环里历史一直在增长（回传工具结果），所以正常续接不受影响。
+        const best = matching.filter((s) => !s.continued && sigs.length > s.count)
+          .sort((a, b) => b.count - a.count)[0];
+        if (best) {
+          sessionKey = best.sessionKey;
+          best.continued = true;
+          if (best.model !== reqModel) {
             // 中途切换模型：失效旧模型的 session 绑定，随后新模型会因 !sessions.has(sessionKey) 自动灌压缩历史续传
-            switchedFrom = slot.model;
+            switchedFrom = best.model;
             sessions.delete(sessionKey);
             sessionTurns.delete(sessionKey);
-            slot.model = reqModel;
+            best.model = reqModel;
           }
         } else {
-          // 槽位已被别的对话续接过（或没有）：判定为另一条分支，换新会话重新灌压缩历史
-          sessionKey = crypto.createHash('sha256').update(`${reqModel}|${convoRaw}|${crypto.randomBytes(8).toString('hex')}`).digest('hex').slice(0, 16);
-          log(slot
-            ? `⚠ 同开头已有对话续接过上一句（${reqModel}），本次判定为另一条分支并换新会话续传`
+          sessionKey = newSessionKey();
+          log(matching.length
+            ? `⚠ 同开头的状态已被别的对话续接过（${reqModel}），本次判定为另一条分支并换新会话续传`
             : `⚠ 找不到可续接的会话分支（${reqModel}），换新会话续传`);
         }
-        branches.set(lastUserFp, { sessionKey, model: reqModel, continued: false });
+        slots.push({ count: sigs.length, fp: curFp, sessionKey, model: reqModel, continued: false });
       }
       if (!sessions.has(sessionKey) && hasPriorTurns) {
         // 代理重启、会话被淘汰或对话中途切换模型：首轮自动灌入紧凑历史续接上下文
