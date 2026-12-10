@@ -382,7 +382,7 @@ function splitCodeSpans(s) {
 }
 
 /** 扣住的尾巴里是否还留着「真的像残缺工具调用」的标记；返回命中片段与位置，没有则 null。
- *  反引号包住的一律不算；光秃秃的 <toolcall> 后面没有调用体也只是提及，不算。 */
+ *  反引号包住的一律不算；只有标签本身、后面没有调用体的空壳也不算（剥标签就行，不该把周围正文一起丢）。 */
 function findLeftoverMark(text, quoteEnd = -1) {
   const src = String(text || '');
   // 仅跳过在 sentText 里已打开的那半截行内代码，并对纯平台 success 外壳先做等长空格屏蔽（不误丢紧跟正文）
@@ -397,7 +397,7 @@ function findLeftoverMark(text, quoteEnd = -1) {
     return m ? { index: m.index, snippet: src.slice(m.index, m.index + 120) } : null;
   };
 
-  // 只把残余外壳标签本身删掉（不吃后面的正文），同时保留无属性的裸 <toolcall> / </toolcall> 提及
+  // 命中就整段丢弃尾巴；只留标签本身（没有调用体）的空壳不算命中，交给 scrubTail 剥标签后保留周围正文
   const dsml = hit(/<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML\s*(?:[|｜]\s*){1,2}[^>]*>/i)
     || hit(/<\s*(?:[|｜]\s*){2}/);
   if (dsml) return dsml;
@@ -421,15 +421,21 @@ function findLeftoverMark(text, quoteEnd = -1) {
   return null;
 }
 
-/** 只把残余非提及标签本身删掉（含 </task_done> / </final_response> / <parameter name="success">true、</toolcall>），
- *  保留无属性的裸 <toolcall> 提及。闭标签一律剥掉：正文里出现字面 </toolcall> 没有意义，
- *  而「前面有个未配对开标签」会把远处的孤立闭标签误当配对留下。 */
+// 任意形态的 <toolcall> / </toolcall> 标签本身：'<' 与 '/' 后允许空白，属性任意
+const TOOLCALL_TAG_RE = /<\s*\/?\s*tool[\s_-]?call\b[^>]*>/gi;
+
+/** 把 <toolcall> / </toolcall> 标签本身从文本里剥掉，代码块与行内代码原样保留 */
+function stripToolcallTags(s) {
+  return splitCodeSpans(s).map((p) => (p.code ? p.text : p.text.replace(TOOLCALL_TAG_RE, ''))).join('');
+}
+
+/** 只把残余标签本身删掉（含 </task_done> / </final_response> / <parameter name="success">true 与任意形态的 <toolcall> 标签），
+ *  不吃标签后面的正文。裸标签是协议标记，漏到聊天窗里就是噪声。 */
 function stripTagsOnly(s) {
   return stripPlatformWrapperTags(s)
     .replace(/<+\s*\/?\s*(?:[|｜]\s*){1,2}\s*DSML\s*(?:[|｜]\s*){1,2}[^>]*>/gi, '')
-    .replace(/<\s*\/?\s*tool[\s_-]?call\b[^>]*\bname\s*=[^>]*>/gi, '')
-    .replace(/<\/?\s*(?:tool[\s_-]?name|parameter|invoke|arguments|function_calls)\b[^>]*>/gi, '')
-    .replace(/<\/tool[\s_-]?call\b[^>]*>/gi, '');
+    .replace(TOOLCALL_TAG_RE, '')
+    .replace(/<\/?\s*(?:tool[\s_-]?name|parameter|invoke|arguments|function_calls)\b[^>]*>/gi, '');
 }
 
 /** 已发出去的正文末尾若留着一个未配对的单反引号，说明扣住的尾巴开头是行内代码引用。
@@ -753,6 +759,29 @@ function createThinkMathEscaper() {
       prev = ch;
     }
     return out;
+  };
+}
+
+/** 思考流里的 <toolcall> 标签同样要剥掉，但流式只能见到增量：尾部未闭合的 '<' 先扣住，
+ *  免得半个标签先漏出去；收尾再 flush 一次。标签都很短，尾部拖过长还不闭合就只是个小于号，别把思考一直扣着。 */
+function createThinkTagStripper() {
+  let raw = '';
+  let sent = 0;
+  return {
+    push(delta) {
+      raw += String(delta || '');
+      const lt = raw.lastIndexOf('<');
+      const tail = lt > raw.lastIndexOf('>') ? raw.length - lt : 0;
+      const stable = tail > 0 && tail <= 64 && !raw.slice(lt).includes('\n') ? lt : raw.length;
+      const out = stripToolcallTags(raw.slice(0, stable)).slice(sent);
+      sent += out.length;
+      return out;
+    },
+    flush() {
+      const out = stripToolcallTags(raw).slice(sent);
+      sent += out.length;
+      return out;
+    },
   };
 }
 
@@ -1685,7 +1714,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     log(`req model=${reqModel} content=${content.length}字 system=${systemRole.length}字 tools=${tools.length} useTools=${useTools} stream=${stream} ctx=${MODE}`);
-    log(`  content 预览: ${JSON.stringify(content.slice(0, 180))}`);
+    // 只在预览里略过 DSH 注入的审批策略变更通知，上行内容原样不动
+    const previewSrc = content.replace(/(?:\[用户\]\n)?The user changed the approval policy from "[^"]*" to "[^"]*"\.?\s*/g, '');
+    log(`  content 预览: ${JSON.stringify(previewSrc.slice(0, 180))}`);
     if (ENV.ADP_DUMP_HEADERS === '1') {
       const h = {};
       for (const [k, v] of Object.entries(req.headers)) {
@@ -1694,6 +1725,13 @@ const server = http.createServer(async (req, res) => {
       }
       log(`  headers: ${JSON.stringify(h)}`);
     }
+
+    const thinkStripper = createThinkTagStripper();
+    const flushThink = () => {
+      if (!stream || res.writableEnded) return;
+      const rest = thinkStripper.flush();
+      if (rest) res.write(`data: ${JSON.stringify(mk({ reasoning_content: thinkEscaper(rest) }))}\n\n`);
+    };
 
     try {
       const parseResult = (res) => {
@@ -1739,7 +1777,8 @@ const server = http.createServer(async (req, res) => {
         onThink: (d) => {
           if (!stream) return;
           markContent();
-          res.write(`data: ${JSON.stringify(mk({ reasoning_content: thinkEscaper(d) }))}\n\n`);
+          const out = thinkStripper.push(d);
+          if (out) res.write(`data: ${JSON.stringify(mk({ reasoning_content: thinkEscaper(out) }))}\n\n`);
         },
       };
 
@@ -1792,7 +1831,7 @@ const server = http.createServer(async (req, res) => {
           if (stream) {
             res.write(`data: ${JSON.stringify(mk({
               reasoning_content: isRefusal
-                ? `\n\n[代理提示：模型误用原生工具名触发「工具不存在」并误报通道不可用，正在纠偏改走 <toolcall> 重试（${promiseTries}/${PROMISE_RETRIES}）…]\n\n`
+                ? `\n\n[代理提示：模型误用原生工具名触发「工具不存在」并误报通道不可用，正在纠偏改走文本级工具调用重试（${promiseTries}/${PROMISE_RETRIES}）…]\n\n`
                 : `\n\n[代理提示：模型只输出了行动预告未调用工具，正在自动重试直接执行（${promiseTries}/${PROMISE_RETRIES}）…]\n\n`,
             }))}\n\n`);
           }
@@ -1991,6 +2030,7 @@ const server = http.createServer(async (req, res) => {
               : '上游连接异常中断，未返回任何内容';
         log(`⚠ ${msg}`);
         if (stream) {
+          flushThink();
           res.write(`data: ${JSON.stringify({ error: { message: msg, type: 'upstream_error' } })}\n\n`);
           res.write('data: [DONE]\n\n');
           return res.end();
@@ -2007,7 +2047,7 @@ const server = http.createServer(async (req, res) => {
             message: {
               role: 'assistant',
               content: finalCalls.length ? (mergedText || null) : mergedText,
-              ...(result.think ? { reasoning_content: thinkEscaper(result.think) } : {}),
+              ...(result.think ? { reasoning_content: thinkEscaper(stripToolcallTags(result.think)) } : {}),
               ...(finalCalls.length ? { tool_calls: finalCalls } : {}),
             },
             finish_reason: finishReason,
@@ -2088,6 +2128,7 @@ const server = http.createServer(async (req, res) => {
         }))}\n\n`);
       }
 
+      flushThink();
       res.write(`data: ${JSON.stringify({ ...mk({}, finishReason), usage })}\n\n`);
       res.write('data: [DONE]\n\n');
       return res.end();
@@ -2102,6 +2143,7 @@ const server = http.createServer(async (req, res) => {
         ? { message: e.message, type: 'rate_limit_error', code: String(e.code || '460011') }
         : { message: e.message, type: 'upstream_error', code: String(e?.upstreamCode || 'upstream_error') };
       if (stream) {
+        flushThink();
         res.write(`data: ${JSON.stringify({ error: errObj })}\n\n`);
         res.write('data: [DONE]\n\n');
         return res.end();

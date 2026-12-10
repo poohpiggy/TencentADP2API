@@ -3,6 +3,10 @@
 //       < ||DSML || invoke>、伪代码 pwsh(...)、裸 JSON、围栏块
 import crypto from 'node:crypto';
 
+// 任意形态的 <toolcall> / </toolcall> 标签本身：'<' 与 '/' 后允许空白，属性任意。
+// 标签是协议标记，不该出现在聊天窗里 —— 模型想展示协议格式得用反引号包住。
+const TOOLCALL_TAG_RE = /<\s*\/?\s*tool[\s_-]?call\b[^>]*>/gi;
+
 function sanitizeArg(v) {
   let s = String(v ?? '');
   // 从第一个可疑标记处截断
@@ -132,16 +136,19 @@ function findBareCutIndex(text) {
   return cut;
 }
 
-/** 清理残留外壳标签（保留无属性的裸 <toolcall> 提及，但清掉 </task_done> / </final_response> 及未闭合 success 参数标签） */
+/** 清掉平台外壳标签：</task_done> / </final_response> 及未闭合 success 参数标签 */
 function stripPlatformWrapperTags(s) {
   return String(s || '')
     .replace(SUCCESS_WRAPPER_RE, '')
     .replace(/<\/?\s*(?:task_done|final_response)\b[^>]*>/gi, '');
 }
 
+/** 清掉残留外壳标签：</task_done> / </final_response> / 未闭合 success 参数标签 / 任意形态的 <toolcall> 标签本身。
+ *  代码块与行内代码原样保留 —— 模型想展示协议格式得用反引号包住。 */
 function stripResidualToolTags(seg) {
-  return stripPlatformWrapperTags(seg)
-    .replace(/<\/?tool[\s_-]?call\b[^>]*\bname\s*=[^>]*>/gi, '');
+  return splitAllCodeSpans(seg)
+    .map((s) => (s.code ? s.text : stripPlatformWrapperTags(s.text).replace(TOOLCALL_TAG_RE, '')))
+    .join('');
 }
 
 /** 按反引号行内代码与三反引号围栏切分文本，清理正文残留标签时跳过所有代码片段 */
@@ -160,29 +167,15 @@ function splitAllCodeSpans(text) {
   return segs;
 }
 
-/** 清理正文里的残余外壳：</task_done>、闭合 </toolcall>、调用轮多余空壳/整行标签；
- *  无属性的裸 <toolcall> 提及（如「我会输出 <toolcall> 块」）保留，闭标签一律剥掉 ——
- *  正文里出现字面 </toolcall> 没有意义，而「前面有个未配对开标签」会把远处的孤立闭标签误当配对留下。 */
-function stripResidualShellTags(text, hadCalls = false) {
-  let segs = splitAllCodeSpans(text).map((seg) => {
-    if (seg.code) return seg;
-    let s = stripPlatformWrapperTags(seg.text);
-    if (hadCalls) {
-      s = s
-        .replace(/<\s*tool[\s_-]?call\b[^>]*>\s*<\/tool[\s_-]?call\b[^>]*>/gi, '')
-        .replace(/^[ \t]*<\/?tool[\s_-]?call\b[^>]*>[ \t]*$/gmi, '');
-    }
-    return { code: false, text: s };
-  });
-
-  const tagRe = /<\/?tool[\s_-]?call\b[^>]*>/gi;
-  segs = segs.map((seg) => {
-    if (seg.code) return seg;
-    return { code: false, text: seg.text.replace(/<\/tool[\s_-]?call\b[^>]*>/gi, '') };
-  });
+/** 清掉正文里所有 <toolcall> / </toolcall> 标签本身，代码块与行内代码原样保留。
+ *  标签是协议标记，漏到聊天窗里就是噪声；模型想展示协议格式得用反引号包住。 */
+function stripResidualShellTags(text) {
+  const segs = splitAllCodeSpans(text).map((seg) => (
+    seg.code ? seg : { code: false, text: stripPlatformWrapperTags(seg.text).replace(TOOLCALL_TAG_RE, '') }
+  ));
 
   const hasNonCodeContent = segs.some((s) => (
-    s.code ? s.text.trim() !== '' : s.text.replace(tagRe, '').trim() !== ''
+    s.code ? s.text.trim() !== '' : s.text.replace(TOOLCALL_TAG_RE, '').trim() !== ''
   ));
   if (!hasNonCodeContent) return '';
   return segs.map((s) => s.text).join('')
@@ -1047,7 +1040,7 @@ function extractCalls(text, tools) {
   const spans = inlineCodeSpans(text);
   const calls = r.calls.filter((c) => !spans.some(([s, e]) => c._pos >= s && c._pos < e));
   for (const c of calls) { delete c._pos; delete c._span; }
-  const cleaned = stripResidualShellTags(r.clean, calls.length > 0);
+  const cleaned = stripResidualShellTags(r.clean);
   // 空壳可能被 <toolcall> 吃掉（不会漏进正文），所以计数要扫原文
   return { ...r, calls, clean: stripDegenerateShells(cleaned, tools).text, shells: stripDegenerateShells(text, tools).count };
 }

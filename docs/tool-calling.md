@@ -157,7 +157,7 @@ JSON 里的参数容器字段名支持：`arguments` / `args` / `params` / `para
 | 行内代码引用**完整调用块**（流式 & 非流式，含同一行连用多个反引号片段） | 不执行、不删示例、不翻转奇偶 | 完整正文原样保留、`tool_calls=[]`（真实上游 `DeepSeek` `235/235` 字、`MiniMax-M4` `209/209` 字、`Kimi` `242/242` 字均完整保留） |
 | 真调用 `write`，参数里带 `` `<toolcall>` `` 与反引号 | 外层跳过、内层保留 | `write` 参数完整写入，不再从 `<toolcall>` 处被 `sanitizeArg` 腰斩（真实上游实测） |
 | 真调用 `write`，参数里带完整 `<toolcall>{"name":"pwsh",...}</toolcall>` | 按外层 JSON 花括号配平切边界，且流式 `emitEarlyStandardCalls` 跳过外层括号内部 | **仅 1 个 `write` 调用**，完整保留内嵌调用文本，不提前截断也不误发第二条 header（真实上游实测） |
-| 裸 `<toolcall>` 提及（后面没有调用体） | 原样保留标签与正文（流式与非流式均不剥壳、不切断后文）；**闭合 `</toolcall>` 一律剥除**（不管前面有没有未配对的开标签），调用轮多余空壳及 `task_done` / `final_response` / `<success>true</success>` 平台外壳同样剥除 | 例：`我会输出 <toolcall> 块` 完整保留；多余 `</toolcall>` 或 `</final_response> <success>true</success> </task_done>` 不再漏进聊天正文，仅输出空外壳时自动重试 |
+| 裸 `<toolcall>` / `</toolcall>` 标签（后面没有调用体） | **标签本身一律剥除**（含 `</ toolcall>`、`< toolcall>` 这类带空白的变体），周围正文原样保留、不断开后文；代码块与行内代码里的标签不动。调用轮多余空壳及 `task_done` / `final_response` / `<success>true</success>` 平台外壳同样剥除 | 例：`我会输出 <toolcall> 块` → `我会输出  块`；`</final_response> <success>true</success> </task_done>` 不再漏进聊天正文，仅输出空外壳时自动重试 |
 | 真被截断的调用（残缺块） | 丢弃并打出命中片段；若流式已提前发出 `header`，收尾时为被丢弃的调用补 `{}` 并改报 `finish_reason=length` | 保留实时提前显示工具名的能力；**`file_path` 前缀只在整个 JSON 对象花括号配平后才提前发**，所以被截断的调用不会漏出半截路径（2026-12-09 之前会漏成 `{"file_path":"a.txt"}` 这种「有路径没内容」的 write） |
 | 工具不在工具表里的完整块 | 仍丢弃，并打出命中片段 | 不变 |
 | 退化空壳（如带 `name=` 的空壳 `<toolcall name="pwsh"></toolcall>`） | 仍剥壳 | 不变 |
@@ -183,6 +183,29 @@ JSON 里的参数容器字段名支持：`arguments` / `args` / `params` / `para
 配对计数用的 `state.open` / `openDepth` 与 `scrubTail` 里预扫 `sentText` 的那整段已一并删除（净 −23 行）。
 
 此前 28 例新旧对照与真实上游 `dsh-path-test` 13/13 均已通过；B/C 改动后已通过解析器单元与 mock 端到端（含 11 种格式写法、反引号/嵌套调用、裸 `<toolcall>` 提及 B1/B2/C1/C2）以及真实上游多 Agent 工具调用验证，真调用、围栏块、参数含反引号/内嵌 `<toolcall>` 的真调用，以及裸 `<toolcall>` 提及与截断提前 header 收尾均可正确处理。
+
+## 裸标签一律剥除（2026-12-10）
+
+2026-12-09 那版只剥闭标签、保留无属性的裸开标签，理由是「模型解释协议时用户得看到它在说什么」。实测下来这条保留规则漏得比留的多：
+
+- 裸开标签 `<toolcall>` 在 13 种形状里有 11 种会漏到聊天窗（空壳对、空壳对夹正文、`final_response` / `task_done` 壳里、落单反引号之后……）；
+- 闭标签写成 `</ toolcall>`（斜杠后带空格）根本匹配不上剥除正则 —— 剥闭标签的正则不允许 `<` / `/` 后有空白，而找开标签的正则允许 `< toolcall`，两边不一致；
+- 思考流（`reasoning_content`）里的标签完全没处理，`onThink` 只做 `$` 转义。
+
+现在正文与思考流里的 `<toolcall>` / `</toolcall>` 标签本身一律剥掉，统一用 `TOOLCALL_TAG_RE = /<\s*\/?\s*tool[\s_-]?call\b[^>]*>/gi`（`parsers.mjs` 与主程序各一份），`stripResidualToolTags()` / `stripResidualShellTags()` / `stripTagsOnly()` 共用。**代码块与行内代码原样保留** —— 模型想展示协议格式得用反引号包住。
+
+思考流是增量的，标签会跨帧，所以 `createThinkTagStripper()` 按「稳定前缀」剥：尾部未闭合的 `<` 先扣住（长度 ≤ 64 且不含换行才扣，拖太长说明那只是个小于号），收尾再 `flush()` 一次；非流式直接对 `result.think` 整体剥。
+
+`findLeftoverMark()` 的「空标签不算命中」保持不变 —— 空壳对不该让整段尾巴被丢弃，剥掉标签、保留周围正文才是对的。
+
+**实测**（mock 上游端到端）：
+
+| | 结果 |
+|---|---|
+| 16 种正文形状（空壳对 / 带空白变体 / 大写 / 带属性 / 平台外壳里 / 落单反引号 / 夹正文） | 裸标签残留 **0**；围栏块与行内代码里的按设计保留 |
+| 思考流 7 例（每片 1～5 字跨帧拆标签、长未闭合 `<`、贴正文、多个标签） | 标签全剥、周围文字一字不丢；长未闭合 `<` 不卡流 |
+| 仓库测试套件 | 21 正例 / 17 反例 + 27 个 E2E 全过（Scenario 18 按新行为改写） |
+| 4 个真调用用例 | `finish_reason`、分片数、参数内容**逐字节不变** |
 
 ## `task_done` 原始调用 JSON 的解包（2026-12-10）
 

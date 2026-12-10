@@ -553,7 +553,7 @@ try {
     assert.equal(res2.content, '构建成功，产物已输出到 dist/index.html。');
   }
 
-  // Scenario 18: Legitimate bare <toolcall> and inline backticked closing tags preserved; stray unquoted </toolcall> stripped
+  // Scenario 18: 裸 <toolcall> / </toolcall> 标签一律剥掉，反引号包住的原样保留
   {
     upstreamHandler = () => ({
       chunks: ['我会输出 <toolcall> 和 `</toolcall>` 包裹块，以及 `</task_done>` 示例。'],
@@ -563,7 +563,9 @@ try {
       messages: [{ role: 'user', content: '解释你怎么调工具' }],
     });
     assert.equal(res.toolCalls.length, 0);
-    assert.equal(res.content, '我会输出 <toolcall> 和 `</toolcall>` 包裹块，以及 `</task_done>` 示例。');
+    assert.ok(!res.content.includes('<toolcall>'), `Bare <toolcall> stripped: ${res.content}`);
+    assert.ok(res.content.includes('`</toolcall>`'), `Backticked </toolcall> preserved: ${res.content}`);
+    assert.ok(res.content.includes('`</task_done>`'), `Backticked </task_done> preserved: ${res.content}`);
 
     upstreamHandler = () => ({
       chunks: ['我会输出 <toolcall> 块，结尾没有 </toolcall> 闭合。'],
@@ -573,8 +575,9 @@ try {
       messages: [{ role: 'user', content: '解释你怎么调工具2' }],
     });
     assert.equal(res2.toolCalls.length, 0);
-    assert.ok(res2.content.includes('<toolcall>'), `Bare <toolcall> mention preserved: ${res2.content}`);
-    assert.ok(!res2.content.includes('</toolcall>'), `Unquoted </toolcall> stripped: ${res2.content}`);
+    assert.ok(!res2.content.includes('<toolcall>'), `Bare <toolcall> stripped: ${res2.content}`);
+    assert.ok(!res2.content.includes('</toolcall>'), `Bare </toolcall> stripped: ${res2.content}`);
+    assert.ok(res2.content.includes('我会输出') && res2.content.includes('闭合。'), `Surrounding prose kept: ${res2.content}`);
   }
 
   // Scenario 19: </final_response> <success>true</success> </task_done> stripped in tool-calls, prose, and standalone retry
