@@ -1635,7 +1635,7 @@ const server = http.createServer(async (req, res) => {
       }, 15000);
     }
 
-    log(`req model=${reqModel} user=${JSON.stringify(body.user ?? null)} content=${content.length}字 system=${systemRole.length}字 tools=${tools.length} useTools=${useTools} stream=${stream} ctx=${MODE}`);
+    log(`req model=${reqModel} content=${content.length}字 system=${systemRole.length}字 tools=${tools.length} useTools=${useTools} stream=${stream} ctx=${MODE}`);
     log(`  content 预览: ${JSON.stringify(content.slice(0, 180))}`);
     if (ENV.ADP_DUMP_HEADERS === '1') {
       const h = {};
