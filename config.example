@@ -45,6 +45,8 @@ COPY_MODE=session
 # ADP_EMPTY_RETRIES=1
 # 上游返回 400400（会话异常或历史过大）时换新会话灌压缩历史重试的次数（默认 1；0 = 关闭）
 # ADP_SESSION_RESET_RETRIES=1
+# 工具调用的 JSON 被上游截断、尾巴整段丢弃时，自动换新会话要求重新输出完整调用的次数（默认 1；0 = 关闭）
+# ADP_CALL_CONTINUE_RETRIES=1
 # 把思考里代码块与行内代码之外的 $ 转义成 \$，避免 DSH 当 KaTeX 公式渲染成斜体（默认 1；0 = 关闭，保留原始 $）
 # ADP_ESCAPE_THINK_DOLLAR=1
 # 救场重试时附带的思考草稿长度（默认 2500）

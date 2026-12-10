@@ -120,6 +120,8 @@ const MAX_RETRIES = Number(ENV.ADP_MAX_RETRIES ?? 4);
 const RETRY_BASE_MS = Number(ENV.ADP_RETRY_BASE_MS ?? 2500);
 // 上游返回 400400（会话异常或历史过大）时换新会话灌压缩历史重试的次数（0 = 关闭）
 const SESSION_RESET_RETRIES = Number(ENV.ADP_SESSION_RESET_RETRIES ?? 1);
+// 工具调用的 JSON 被上游截断、尾巴整段丢弃时，自动换新会话要求重新输出完整调用的次数（0 = 关闭）
+const CALL_CONTINUE_RETRIES = Number(ENV.ADP_CALL_CONTINUE_RETRIES ?? 1);
 // 工具调用被平台截断后，自动精简重试时要求的单次字数（上限按 4/3 算，默认即 6000～8000）
 const CHUNK_CHARS = Number(ENV.ADP_CHUNK_CHARS ?? 6000);
 const CHUNK_MAX_CHARS = Math.round(CHUNK_CHARS * 4 / 3);
@@ -1893,6 +1895,34 @@ const server = http.createServer(async (req, res) => {
         await retryShellOrMark();
         await retryActionPromises();
         await retryEmptyReply();
+      }
+
+      // 工具调用的 JSON 被上游写到一半截断、尾巴整段被丢弃时，自动换新会话要求重新输出完整调用。
+      // 现有 isTruncatedCall 要求「没有 usage 且没有 is_final」，覆盖不到「上游正常收尾但调用没写完」这种
+      // （实测 usage=28874、is_final=true 时调用照样被截断）。客户端已经收到过正文就不重试，避免重复回答。
+      for (let cTry = 0; cTry < CALL_CONTINUE_RETRIES && useTools && !finalCalls.length && !sentText; cTry++) {
+        const tailPrefix = sentText.slice(sentText.lastIndexOf('\n') + 1);
+        const quoteEnd = quotedTailEnd(tailPrefix, pendingText);
+        const mark = findLeftoverMark(pendingText, quoteEnd);
+        if (!mark) break;
+        log(`⚠ 工具调用的 JSON 被上游截断、尾巴整段丢弃（${pendingText.length} 字），自动换新会话要求重新输出完整调用（${cTry + 1}/${CALL_CONTINUE_RETRIES}）`);
+        if (stream) {
+          res.write(`data: ${JSON.stringify(mk({
+            reasoning_content: '\n\n[代理提示：模型上一轮的工具调用写到一半被平台截断，整段输出已丢弃，正在自动要求重新输出完整调用…]\n\n',
+          }))}\n\n`);
+        }
+        pendingText = '';
+        nextHoldLog = 2000;
+        holdingPromiseDone = false;
+        const base = callOpts.fullContent || content;
+        const early0 = earlyEmitted[0];
+        const toolHint = early0 ? `请重新调用同一个工具 ${early0.name}，` : '请重新调用工具，';
+        result = await chatWithGate({
+          ...callOpts,
+          content: `${base}\n\n[系统提示：上一轮你的 <toolcall> 工具调用 JSON 写到一半就被平台截断了，代理没能解析出任何有效调用，整段输出已丢弃。${toolHint}这次必须输出一个**完整、JSON 闭合**的 <toolcall>{"name":"工具名","arguments":{...}}</toolcall>；如果单次写不完，就先把参数精简到能一次写完，再分多轮用 edit 补细节，严禁再输出半截 JSON。]`,
+          freshSession: true,
+        });
+        ({ finalCalls, finalText, shells } = parseResult(result));
       }
 
       // 实测：正常收尾时上游最后一条 reply 帧一定带 is_final=true（可能是 content 为空的收尾帧）；
