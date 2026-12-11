@@ -1074,7 +1074,9 @@ try {
         customTools: toolsWithAskUser,
         messages: [{ role: 'user', content: `提问测试 ${tc.label}` }],
       });
-      assert.ok(seenSys.includes('严禁原生调用平台函数 `ask_user`'), 'Must forbid native ask_user');
+      assert.ok(seenSys.includes('向用户提问是允许的正常操作'), 'Must state asking the user is allowed');
+      assert.ok(seenSys.includes('不要为了提问而提问'), 'Must warn against asking just for the sake of asking');
+      assert.ok(!seenSys.includes('平台函数 `ask_user`'), 'Must not name the platform ask_user function');
       assert.ok(seenSys.includes('{"name":"ask_user_question"'), 'Must inject ask_user_question example');
       assert.ok(seenSys.includes('do not treat the skip as permission'), 'Must preserve >80 chars description for ask_user_question');
       assert.ok(seenSys.includes('questions:object[]{'), 'Must render nested questions schema');
