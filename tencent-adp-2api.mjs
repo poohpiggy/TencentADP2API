@@ -1541,40 +1541,91 @@ const server = http.createServer(async (req, res) => {
           // 重试不改历史，所以补一条同前缀的槽位：下一轮真实历史要能接上同一个 session。
           pushSlot(sessionKey, false);
         } else {
-          sessionKey = newSessionKey();
-          // 换新会话时把「为什么没接上」摊开：本次历史条数与首条、各槽位存了几条 / 是否已被续接 / 是不是别的模型
-          const headMsg = branchMsgs[0];
-          const head = headMsg ? `${headMsg.role || '?'}:${String(branchText(headMsg) || '').slice(0, 60).replace(/\s+/g, ' ')}` : '(空)';
-          const slotInfo = slots.map((s) => `${s.count}条${s.continued ? '已续接' : '未续接'}${s.model !== reqModel ? `/${s.model}` : ''}`).join('、') || '无槽位';
-          // 再摊开「差在哪一条」：第几条、什么角色、是不是只差工具正文/参数
-          let mismatch = '';
-          const probe = slots.filter((s) => s.dg).sort((a, b) => b.count - a.count)[0];
-          if (probe) {
-            const upTo = Math.min(probe.count, sigs.length);
-            let first = -1;
-            let diffs = 0;
-            let volatile = 0;
-            for (let i = 0; i < upTo; i += 1) {
-              const a = dgAt(probe.dg, i);
-              const b = dgAt(curDg, i);
-              if (!a || !b || a === b) continue;
-              diffs += 1;
-              if (first < 0) first = i;
-              const la = dgAt(probe.ldg, i);
-              if (la && la === dgAt(curLDg, i)) volatile += 1;
+          // 兜底：客户端把历史拦腰重写（上下文压缩）后首句已换，按种子查不到槽位、也当不了任何槽位的前缀；
+          // 但本次历史的尾部若与某个存活会话的尾部逐条一致，就还是同一段对话 —— 续接它，
+          // 省掉重灌 2.4 万字、也保住平台侧的会话记忆。公共尾部必须够长且唯一，宁可重灌也不串线。
+          const TAIL_MIN_MATCH = 8;
+          const TAIL_SKIP_MAX = 4;
+          const tailNeed = Math.max(TAIL_MIN_MATCH, Math.ceil(sigs.length / 2));
+          const curDgs = sigs.map((x) => dg(x));
+          const curLDgs = lsigs.map((x) => dg(x));
+          const tailLen = (packed, cur, skip) => {
+            if (!packed) return 0;
+            const total = packed.off + packed.dgs.length / 8;
+            const curEnd = cur.length - skip;
+            let n = 0;
+            while (n < curEnd && n < total) {
+              const a = dgAt(packed, total - 1 - n);
+              if (!a || a !== cur[curEnd - 1 - n]) break;
+              n += 1;
             }
-            if (first >= 0) {
-              const m = coreMsgs[first];
-              const now = String(branchText(m) || '').slice(0, 40).replace(/\s+/g, ' ');
-              mismatch = `｜差在第${first + 1}条(${m?.role || '?'})共${diffs}处、其中${volatile}处只差工具正文/参数｜现文「${now}」`;
-            } else if (probe.count > sigs.length) {
-              mismatch = `｜最近槽位存了${probe.count}条，比本次长${probe.count - sigs.length}条`;
-            }
+            return n;
+          };
+          // 每个 sessionKey 只认最后推的那条槽位：更早的槽位说明上游已经收过更多内容，接上去会串线。
+          const newestBySession = new Map();
+          for (const list of convoBranches.values()) {
+            for (const s of list) newestBySession.set(s.sessionKey, s);
           }
-          log(matching.length
-            ? `⚠ 同开头的状态已被别的对话续接过（${reqModel}），本次判定为另一条分支并换新会话续传｜本次${sigs.length}条｜槽位${slotInfo}${mismatch}`
-            : `⚠ 找不到可续接的会话分支（${reqModel}），换新会话续传｜本次${sigs.length}条｜首条${head}｜槽位${slotInfo}${mismatch}`);
-          pushSlot(sessionKey, false);
+          let tailBest = 0;
+          const tailHits = [];
+          for (const s of newestBySession.values()) {
+            if (s.continued || s.model !== reqModel || !sessions.has(s.sessionKey)) continue;
+            let len = 0;
+            let kind = 'strict';
+            // 压缩后客户端可能又追加了几条新消息（摘要回复、续写指令），允许跳过本次历史末尾这几位再对齐
+            for (let skip = 0; skip <= TAIL_SKIP_MAX && skip < sigs.length; skip += 1) {
+              const strictLen = tailLen(s.dg, curDgs, skip);
+              const looseLen = tailLen(s.ldg, curLDgs, skip);
+              const best = Math.max(strictLen, looseLen);
+              if (best > len) { len = best; kind = strictLen >= looseLen ? 'strict' : 'loose'; }
+            }
+            if (len > tailBest) tailBest = len;
+            if (len >= tailNeed) tailHits.push({ s, len, kind });
+          }
+          const tailTop = tailHits.sort((a, b) => b.len - a.len)[0];
+          const tailAmbiguous = !!tailTop && tailHits.some((h) => h.len === tailTop.len && h.s.sessionKey !== tailTop.s.sessionKey);
+          if (tailTop && !tailAmbiguous) {
+            sessionKey = tailTop.s.sessionKey;
+            tailTop.s.continued = true;
+            pushSlot(sessionKey, false);
+            log(`↺ 历史首句已被客户端改写（上下文压缩），按尾部指纹续接会话 ${sessionKey}｜本次${sigs.length}条｜公共尾部${tailTop.len}条（${tailTop.kind}）`);
+          } else {
+            sessionKey = newSessionKey();
+            // 换新会话时把「为什么没接上」摊开：本次历史条数与首条、各槽位存了几条 / 是否已被续接 / 是不是别的模型
+            const headMsg = branchMsgs[0];
+            const head = headMsg ? `${headMsg.role || '?'}:${String(branchText(headMsg) || '').slice(0, 60).replace(/\s+/g, ' ')}` : '(空)';
+            const slotInfo = slots.map((s) => `${s.count}条${s.continued ? '已续接' : '未续接'}${s.model !== reqModel ? `/${s.model}` : ''}`).join('、') || '无槽位';
+            // 再摊开「差在哪一条」：第几条、什么角色、是不是只差工具正文/参数
+            let mismatch = '';
+            const probe = slots.filter((s) => s.dg).sort((a, b) => b.count - a.count)[0];
+            if (probe) {
+              const upTo = Math.min(probe.count, sigs.length);
+              let first = -1;
+              let diffs = 0;
+              let volatile = 0;
+              for (let i = 0; i < upTo; i += 1) {
+                const a = dgAt(probe.dg, i);
+                const b = dgAt(curDg, i);
+                if (!a || !b || a === b) continue;
+                diffs += 1;
+                if (first < 0) first = i;
+                const la = dgAt(probe.ldg, i);
+                if (la && la === dgAt(curLDg, i)) volatile += 1;
+              }
+              if (first >= 0) {
+                const m = coreMsgs[first];
+                const now = String(branchText(m) || '').slice(0, 40).replace(/\s+/g, ' ');
+                mismatch = `｜差在第${first + 1}条(${m?.role || '?'})共${diffs}处、其中${volatile}处只差工具正文/参数｜现文「${now}」`;
+              } else if (probe.count > sigs.length) {
+                mismatch = `｜最近槽位存了${probe.count}条，比本次长${probe.count - sigs.length}条`;
+              }
+            }
+            const tailNote = `｜尾部兜底未命中（最长公共尾部${tailBest}条，需≥${tailNeed}条${tailAmbiguous ? '，且命中多个会话' : ''}）`;
+            log((matching.length
+              ? `⚠ 同开头的状态已被别的对话续接过（${reqModel}），本次判定为另一条分支并换新会话续传｜本次${sigs.length}条｜槽位${slotInfo}${mismatch}`
+              : `⚠ 找不到可续接的会话分支（${reqModel}），换新会话续传｜本次${sigs.length}条｜首条${head}｜槽位${slotInfo}${mismatch}`) + tailNote);
+            pushSlot(sessionKey, false);
+          }
         }
       }
       if (!sessions.has(sessionKey) && hasPriorTurns) {

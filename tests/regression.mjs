@@ -1397,7 +1397,57 @@ try {
     assert.equal(reqs[1].session_id, reqs[0].session_id, '分块切点不同也必须续接同一会话');
   }
 
-  console.log('All 34 E2E scenarios passed!');
+  // Scenario 36: 客户端上下文压缩把历史拦腰重写（首句换成摘要）后，必须按尾部指纹续接原会话，不得重灌
+  {
+    const reqs = [];
+    upstreamHandler = (body) => { reqs.push(body); return { chunks: ['好的。'] }; };
+    const p = '尾部指纹开场白';
+    const history = [{ role: 'user', content: p }];
+    await callProxyRaw({ stream: false, messages: [...history] });
+    for (let i = 1; i <= 6; i += 1) {
+      history.push({ role: 'assistant', content: `A${i}` }, { role: 'user', content: `第${i}轮` });
+      await callProxyRaw({ stream: false, messages: [...history] });
+    }
+    const firstSession = reqs[0].session_id;
+    assert.ok(reqs.every((r) => r.session_id === firstSession), '养对话阶段必须一直续接同一会话');
+
+    // 压缩请求：历史截断到前面一段 + 合成指令，尾部与旧会话对不上，必须换新会话
+    await callProxyRaw({
+      stream: false,
+      messages: [...history.slice(0, 11), { role: 'user', content: 'You are performing a CONTEXT CHECKPOINT. Summarize the conversation above.' }],
+    });
+    assert.notEqual(reqs[reqs.length - 1].session_id, firstSession, '压缩请求的尾部对不上，必须换新会话重灌');
+
+    // 压缩后：首句换成摘要、原尾部原样保留、末尾再追加一条新消息
+    const compacted = [
+      { role: 'user', content: 'This is an automatically generated checkpoint condensing an earlier part of the conversation.' },
+      ...history.slice(3),
+      { role: 'user', content: '压缩后继续' },
+    ];
+    const mark = proxyLogs.length;
+    await callProxyRaw({ stream: false, messages: compacted });
+    assert.equal(reqs[reqs.length - 1].session_id, firstSession, '压缩后必须按尾部指纹续接原会话');
+    const logs = proxyLogs.slice(mark);
+    assert.ok(logs.includes('按尾部指纹续接'), `必须记录尾部指纹续接，实际日志：${logs}`);
+    assert.ok(!logs.includes('尾部兜底未命中'), `不该落到重灌，实际日志：${logs}`);
+    assert.ok(!logs.includes('已自动续传紧凑上下文'), `不该重灌压缩历史，实际日志：${logs}`);
+
+    // 压缩后的后续轮次走新种子下的槽位，仍要接上同一个会话
+    await callProxyRaw({
+      stream: false,
+      messages: [...compacted, { role: 'assistant', content: 'A7' }, { role: 'user', content: '第7轮' }],
+    });
+    assert.equal(reqs[reqs.length - 1].session_id, firstSession, '压缩后的后续轮次仍必须接上同一会话');
+
+    // 另一段对话只共享很短一段尾巴时不得误接
+    await callProxyRaw({
+      stream: false,
+      messages: [{ role: 'user', content: '另一段对话' }, ...history.slice(-3), { role: 'user', content: '短尾巴' }],
+    });
+    assert.notEqual(reqs[reqs.length - 1].session_id, firstSession, '只共享短尾巴的另一段对话不得误接');
+  }
+
+  console.log('All 35 E2E scenarios passed!');
 } finally {
   const exited = proxy.exitCode !== null ? Promise.resolve() : new Promise((r) => proxy.once('exit', r));
   proxy.kill();
