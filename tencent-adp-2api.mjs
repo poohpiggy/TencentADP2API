@@ -1198,9 +1198,16 @@ const sendJson = (res, code, obj) => {
 };
 
 const readBody = (req) => new Promise((resolve, reject) => {
-  let raw = '';
-  req.on('data', (c) => (raw += c));
-  req.on('end', () => { try { resolve(raw ? JSON.parse(raw) : {}); } catch (e) { reject(e); } });
+  // 必须先收 Buffer 再整体按 utf8 解码：逐块 `raw += c` 会把跨块的多字节字符解成 U+FFFD，
+  // 同一段历史在不同请求大小下坏在不同位置，前缀指纹就永远对不上 —— 会话每轮都丢。
+  const chunks = [];
+  req.on('data', (c) => chunks.push(c));
+  req.on('end', () => {
+    try {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      resolve(raw ? JSON.parse(raw) : {});
+    } catch (e) { reject(e); }
+  });
   req.on('error', reject);
 });
 
@@ -1397,15 +1404,75 @@ const server = http.createServer(async (req, res) => {
       // 不能按用户提问查 —— 工具循环里连续几轮只是回传工具结果、用户提问并不推进，
       // 按提问查会每轮都撞上「已续接」而判定成另一条分支，每轮重灌整段压缩历史。
       const fp = (s) => crypto.createHash('sha256').update(String(s || '')).digest('hex').slice(0, 16);
-      const sigs = branchMsgs.map((m) => JSON.stringify([
+      const dg = (s) => crypto.createHash('sha256').update(String(s || '')).digest('hex').slice(0, 8);
+      // 严格指纹：连工具结果正文、tool_call 参数一起算。
+      const strictSig = (m) => JSON.stringify([
         m?.role || '',
         branchText(m),
         m?.tool_call_id || '',
         m?.name || '',
         (m?.tool_calls || []).map((tc) => `${tc?.function?.name || ''}:${tc?.function?.arguments || ''}`).join('|'),
-      ]));
+      ]);
+      // 结构指纹：只认「哪一步调了哪个工具」。tool_call id 每次调用随机生成，两条不同分支
+      // 不可能撞出同一串 id，所以它足以区分分支；而工具结果正文与调用参数会被中间层
+      // （token-saver 压缩、输出留存、清洗）逐轮改写，算进去就会整张表查不到、每轮重灌。
+      const looseSig = (m) => JSON.stringify([
+        m?.role || '',
+        m?.role === 'tool' ? '' : branchText(m),
+        m?.tool_call_id || '',
+        m?.name || '',
+        (m?.tool_calls || []).map((tc) => `${tc?.id || ''}:${tc?.function?.name || ''}`).join('|'),
+      ]);
+      // 客户端插件的断流恢复 / 续写会在请求末尾追加合成消息（英文指令）。它们只存在于这一次
+      // 请求里，不会进持久历史 —— 算进指纹的话，重试会把父槽位吃掉、又留下一条「带合成尾巴」
+      // 的槽位，下一轮真实历史两头都对不上，于是每轮都换新会话重灌。
+      const SYNTH_TAIL = [
+        'The previous response was interrupted before its final answer.',
+        'You reached the output token limit and your answer was cut off mid-way.',
+      ];
+      let synthTail = 0;
+      {
+        const last = branchMsgs[branchMsgs.length - 1];
+        const lastText = last?.role === 'user' ? branchText(last) : '';
+        if (SYNTH_TAIL.some((p) => lastText.startsWith(p))) {
+          synthTail = 1;
+          const prev = branchMsgs[branchMsgs.length - 2];
+          if (prev?.role === 'assistant' && !(prev?.tool_calls || []).length) synthTail = 2;
+        }
+      }
+      const coreMsgs = synthTail > 0 ? branchMsgs.slice(0, branchMsgs.length - synthTail) : branchMsgs;
+      const sigs = coreMsgs.map(strictSig);
+      const lsigs = coreMsgs.map(looseSig);
       const prefixFp = (n) => fp(sigs.slice(0, n).join('\u0001'));
+      const prefixLFp = (n) => fp(lsigs.slice(0, n).join('\u0001'));
       const curFp = prefixFp(sigs.length);
+      const curLFp = prefixLFp(sigs.length);
+      // 骨架指纹：再把「注入噪声」整条踢出去 —— 包着 <system-reminder>/<ctx> 的、或元信息文本。
+      // 它们不是用户说的话，却会随文件策略、工作目录、AGENTS.md 更新、采样时间逐轮重排或重渲染；
+      // 只要它们在轮次之间变了，前缀就对不上，于是每轮重灌。
+      const isNoiseUser = (m) => {
+        if (m?.role !== 'user') return false;
+        const raw = textOfMsg(m);
+        if (/<system-reminder>/i.test(raw) || /<ctx>/i.test(raw)) return true;
+        const t = stripNotice(stripCtx(raw));
+        return !t || isMeta(t);
+      };
+      const skelMsgs = [];
+      const skelIdx = [];
+      coreMsgs.forEach((m, i) => { if (!isNoiseUser(m)) { skelMsgs.push(m); skelIdx.push(i); } });
+      const ksigs = skelMsgs.map(looseSig);
+      const prefixKFp = (n) => fp(ksigs.slice(0, n).join('\u0001'));
+      const curKFp = prefixKFp(ksigs.length);
+      // 逐条摘要只用于「为什么没接上」的诊断，且只留给每个对话最新的 3 个槽位。
+      const DIGEST_CAP = 1024;
+      const packDg = (arr) => ({ dgs: arr.slice(Math.max(0, arr.length - DIGEST_CAP)).join(''), off: Math.max(0, arr.length - DIGEST_CAP) });
+      const dgAt = (packed, i) => {
+        if (!packed || i < packed.off) return '';
+        const at = (i - packed.off) * 8;
+        return at + 8 > packed.dgs.length ? '' : packed.dgs.slice(at, at + 8);
+      };
+      const curDg = packDg(sigs.map(dg));
+      const curLDg = packDg(lsigs.map(dg));
 
       let slots = convoBranches.get(convoSeed);
       if (!slots) { slots = []; convoBranches.set(convoSeed, slots); }
@@ -1414,7 +1481,27 @@ const server = http.createServer(async (req, res) => {
 
       const newSessionKey = () => crypto.createHash('sha256')
         .update(`${reqModel}|${convoRaw}|${crypto.randomBytes(8).toString('hex')}`).digest('hex').slice(0, 16);
-      const matching = slots.filter((s) => s.count <= sigs.length && prefixFp(s.count) === s.fp);
+      const pushSlot = (key, continued) => {
+        slots.push({
+          count: sigs.length, fp: curFp, lfp: curLFp, dg: curDg, ldg: curLDg,
+          kcount: ksigs.length, kfp: curKFp,
+          sessionKey: key, model: reqModel, continued,
+        });
+        for (const old of slots.slice(0, -3)) { delete old.dg; delete old.ldg; }
+      };
+      const strictSet = new Set(slots.filter((s) => s.count <= sigs.length && prefixFp(s.count) === s.fp));
+      const looseSet = new Set(slots.filter((s) => s.lfp && s.count <= sigs.length && prefixLFp(s.count) === s.lfp));
+      const skelSet = new Set(slots.filter((s) => s.kfp && s.kcount <= ksigs.length && prefixKFp(s.kcount) === s.kfp));
+      // 三档指纹从严到宽：严格（含工具正文与参数）→ 结构（不含）→ 骨架（再踢掉注入噪声）。
+      // 合并取**最长**命中 —— 不能因为严格命中了一条短的槽位就放弃更长的命中，那样反而会把会话弄丢。
+      const cands = [];
+      for (const s of slots) {
+        const kind = strictSet.has(s) ? 'strict' : looseSet.has(s) ? 'loose' : skelSet.has(s) ? 'skeleton' : '';
+        if (!kind) continue;
+        const covered = kind === 'skeleton' ? (skelIdx[s.kcount - 1] ?? 0) + 1 : s.count;
+        cands.push({ s, kind, covered, rank: kind === 'strict' ? 3 : kind === 'loose' ? 2 : 1 });
+      }
+      const matching = cands.map((c) => c.s);
 
       let switchedFrom = '';
       if (!hasPriorTurns) {
@@ -1422,36 +1509,73 @@ const server = http.createServer(async (req, res) => {
         // （另一个同首句的对话），把它和新建的槽位都标成不可续接 —— 两边第 2 轮都会走分支，谁也接不上谁。
         for (const s of matching) s.continued = true;
         sessionKey = newSessionKey();
-        slots.push({ count: sigs.length, fp: curFp, sessionKey, model: reqModel, continued: matching.length > 0 });
+        pushSlot(sessionKey, matching.length > 0);
         if (matching.length) log(`↺ 检测到新对话首轮（${reqModel}），同开头已有别的对话，本次走独立分支`);
       } else {
         // 续接要求：槽位未被续接过，且当前历史比槽位存的时候**更长**。
         // 「更长」这条是关键 —— 两个开头相同的对话如果在某一轮历史逐字节相同，光看状态分不出谁是谁，
         // 但同一长度的第二次到达必然是另一条对话，不能接上第一个的 session。
         // 工具循环里历史一直在增长（回传工具结果），所以正常续接不受影响。
-        const best = matching.filter((s) => !s.continued && sigs.length > s.count)
-          .sort((a, b) => b.count - a.count)[0];
+        // 例外：断流恢复 / 续写重试只是把合成尾巴接在原历史后面，长度不变，必须允许它接上。
+        const best = cands
+          .filter((c) => !c.s.continued && (c.covered < sigs.length || (synthTail > 0 && c.covered === sigs.length)))
+          .sort((a, b) => (b.covered - a.covered) || (b.rank - a.rank))[0];
         if (best) {
-          sessionKey = best.sessionKey;
-          best.continued = true;
-          if (best.model !== reqModel) {
+          const slot = best.s;
+          sessionKey = slot.sessionKey;
+          slot.continued = true;
+          if (synthTail > 0 && best.covered === sigs.length) {
+            log(`↺ 断流恢复/续写重试（${reqModel}），沿用会话 ${sessionKey}｜本次${branchMsgs.length}条（末尾合成${synthTail}条不计入指纹）`);
+          } else if (best.kind === 'loose') {
+            log(`↺ 历史前缀只有工具结果正文/调用参数变了（${reqModel}），按结构指纹续接会话 ${sessionKey}｜本次${sigs.length}条`);
+          } else if (best.kind === 'skeleton') {
+            log(`↺ 历史前缀只有注入噪声消息变了（${reqModel}），按骨架指纹续接会话 ${sessionKey}｜本次${sigs.length}条`);
+          }
+          if (slot.model !== reqModel) {
             // 中途切换模型：失效旧模型的 session 绑定，随后新模型会因 !sessions.has(sessionKey) 自动灌压缩历史续传
-            switchedFrom = best.model;
+            switchedFrom = slot.model;
             sessions.delete(sessionKey);
             sessionTurns.delete(sessionKey);
-            best.model = reqModel;
+            slot.model = reqModel;
           }
+          // 重试不改历史，所以补一条同前缀的槽位：下一轮真实历史要能接上同一个 session。
+          pushSlot(sessionKey, false);
         } else {
           sessionKey = newSessionKey();
           // 换新会话时把「为什么没接上」摊开：本次历史条数与首条、各槽位存了几条 / 是否已被续接 / 是不是别的模型
           const headMsg = branchMsgs[0];
           const head = headMsg ? `${headMsg.role || '?'}:${String(branchText(headMsg) || '').slice(0, 60).replace(/\s+/g, ' ')}` : '(空)';
           const slotInfo = slots.map((s) => `${s.count}条${s.continued ? '已续接' : '未续接'}${s.model !== reqModel ? `/${s.model}` : ''}`).join('、') || '无槽位';
+          // 再摊开「差在哪一条」：第几条、什么角色、是不是只差工具正文/参数
+          let mismatch = '';
+          const probe = slots.filter((s) => s.dg).sort((a, b) => b.count - a.count)[0];
+          if (probe) {
+            const upTo = Math.min(probe.count, sigs.length);
+            let first = -1;
+            let diffs = 0;
+            let volatile = 0;
+            for (let i = 0; i < upTo; i += 1) {
+              const a = dgAt(probe.dg, i);
+              const b = dgAt(curDg, i);
+              if (!a || !b || a === b) continue;
+              diffs += 1;
+              if (first < 0) first = i;
+              const la = dgAt(probe.ldg, i);
+              if (la && la === dgAt(curLDg, i)) volatile += 1;
+            }
+            if (first >= 0) {
+              const m = coreMsgs[first];
+              const now = String(branchText(m) || '').slice(0, 40).replace(/\s+/g, ' ');
+              mismatch = `｜差在第${first + 1}条(${m?.role || '?'})共${diffs}处、其中${volatile}处只差工具正文/参数｜现文「${now}」`;
+            } else if (probe.count > sigs.length) {
+              mismatch = `｜最近槽位存了${probe.count}条，比本次长${probe.count - sigs.length}条`;
+            }
+          }
           log(matching.length
-            ? `⚠ 同开头的状态已被别的对话续接过（${reqModel}），本次判定为另一条分支并换新会话续传｜本次${sigs.length}条｜槽位${slotInfo}`
-            : `⚠ 找不到可续接的会话分支（${reqModel}），换新会话续传｜本次${sigs.length}条｜首条${head}｜槽位${slotInfo}`);
+            ? `⚠ 同开头的状态已被别的对话续接过（${reqModel}），本次判定为另一条分支并换新会话续传｜本次${sigs.length}条｜槽位${slotInfo}${mismatch}`
+            : `⚠ 找不到可续接的会话分支（${reqModel}），换新会话续传｜本次${sigs.length}条｜首条${head}｜槽位${slotInfo}${mismatch}`);
+          pushSlot(sessionKey, false);
         }
-        slots.push({ count: sigs.length, fp: curFp, sessionKey, model: reqModel, continued: false });
       }
       if (!sessions.has(sessionKey) && hasPriorTurns) {
         // 代理重启、会话被淘汰或对话中途切换模型：首轮自动灌入紧凑历史续接上下文

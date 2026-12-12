@@ -91,10 +91,10 @@ console.log('Unit tests passed:', positives.length, 'positives,', negatives.leng
 // 2) 端到端 Mock 上游 + 独立端口代理测试
 let upstreamHandler = null;
 const upstream = http.createServer((req, res) => {
-  let raw = '';
-  req.on('data', (c) => (raw += c));
+  const chunks = [];
+  req.on('data', (c) => chunks.push(c));
   req.on('end', () => {
-    const body = JSON.parse(raw);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     const plan = upstreamHandler(body);
     res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
     if (plan.rawFrames) {
@@ -1193,7 +1193,211 @@ try {
     ]);
   }
 
-  console.log('All 28 E2E scenarios passed!');
+  // Scenario 30: 中间层逐轮改写工具结果正文 / tool_call 参数时，结构指纹必须续接同一会话
+  {
+    const reqs = [];
+    upstreamHandler = (body) => { reqs.push(body); return { chunks: ['好的。'] }; };
+    const p = '结构指纹开场白';
+    const tc = (args) => ({ id: 'c1', type: 'function', function: { name: 'working_directory', arguments: args } });
+    const mark = proxyLogs.length;
+    await callProxyRaw({ stream: false, messages: [{ role: 'user', content: p }] });
+    await callProxyRaw({
+      stream: false,
+      messages: [
+        { role: 'user', content: p },
+        { role: 'assistant', content: null, tool_calls: [tc('{}')] },
+        { role: 'tool', tool_call_id: 'c1', name: 'working_directory', content: 'E:/tmp 原始输出' },
+      ],
+    });
+    // 同一段对话，但工具结果正文被压缩、调用参数被重排
+    await callProxyRaw({
+      stream: false,
+      messages: [
+        { role: 'user', content: p },
+        { role: 'assistant', content: null, tool_calls: [tc('{ }')] },
+        { role: 'tool', tool_call_id: 'c1', name: 'working_directory', content: 'E:/tmp 压缩后的输出' },
+        { role: 'assistant', content: 'A2' },
+        { role: 'user', content: '第三轮' },
+      ],
+    });
+    assert.equal(reqs.length, 3);
+    assert.equal(reqs[1].session_id, reqs[0].session_id, '工具循环第 2 轮必须续接');
+    assert.equal(reqs[2].session_id, reqs[0].session_id, '工具结果正文/参数被改写后仍必须续接同一会话');
+    const logs = proxyLogs.slice(mark);
+    assert.ok(logs.includes('按结构指纹续接'), `必须记录结构指纹续接，实际日志：${logs}`);
+    assert.ok(!logs.includes('找不到可续接的会话分支'), `不该换新会话，实际日志：${logs}`);
+  }
+
+  // Scenario 31: 断流恢复重试（末尾追加 1 条合成指令）必须沿用同一会话，且之后的真实轮次仍要接上
+  {
+    const reqs = [];
+    upstreamHandler = (body) => { reqs.push(body); return { chunks: ['好的。'] }; };
+    const p = '恢复重试开场白';
+    const base = [
+      { role: 'user', content: p },
+      { role: 'assistant', content: 'A1' },
+      { role: 'user', content: '第二轮' },
+    ];
+    await callProxyRaw({ stream: false, messages: [{ role: 'user', content: p }] });
+    await callProxyRaw({ stream: false, messages: base });
+    await callProxyRaw({
+      stream: false,
+      messages: [...base, {
+        role: 'user',
+        content: [{ type: 'text', text: 'The previous response was interrupted before its final answer. Complete the original task using the conversation above.' }],
+      }],
+    });
+    await callProxyRaw({ stream: false, messages: [...base, { role: 'assistant', content: 'A2' }, { role: 'user', content: '第三轮' }] });
+    assert.equal(reqs.length, 4);
+    assert.equal(reqs[1].session_id, reqs[0].session_id, '真实第 2 轮必须续接');
+    assert.equal(reqs[2].session_id, reqs[0].session_id, '断流恢复重试必须沿用同一会话');
+    assert.equal(reqs[3].session_id, reqs[0].session_id, '恢复重试之后的真实轮次仍必须接上同一会话');
+  }
+
+  // Scenario 32: 续写重试（末尾追加 assistant 残稿 + 合成指令）同样不得吃掉会话
+  {
+    const reqs = [];
+    upstreamHandler = (body) => { reqs.push(body); return { chunks: ['好的。'] }; };
+    const p = '续写重试开场白';
+    const base = [
+      { role: 'user', content: p },
+      { role: 'assistant', content: 'A1' },
+      { role: 'user', content: '第二轮' },
+    ];
+    await callProxyRaw({ stream: false, messages: [{ role: 'user', content: p }] });
+    await callProxyRaw({ stream: false, messages: base });
+    await callProxyRaw({
+      stream: false,
+      messages: [...base,
+        { role: 'assistant', content: '被截断的答案' },
+        {
+          role: 'user',
+          content: [{ type: 'text', text: 'You reached the output token limit and your answer was cut off mid-way. Continue exactly where the previous message stopped.' }],
+        },
+      ],
+    });
+    await callProxyRaw({ stream: false, messages: [...base, { role: 'assistant', content: 'A2' }, { role: 'user', content: '第三轮' }] });
+    assert.equal(reqs.length, 4);
+    assert.equal(reqs[2].session_id, reqs[0].session_id, '续写重试必须沿用同一会话');
+    assert.equal(reqs[3].session_id, reqs[0].session_id, '续写重试之后的真实轮次仍必须接上同一会话');
+  }
+
+  // Scenario 33: 放松指纹后仍不能把另一条分支误判成同一段对话
+  {
+    const reqs = [];
+    upstreamHandler = (body) => { reqs.push(body); return { chunks: ['好的。'] }; };
+    const p = '分支隔离结构指纹开场白';
+    const tc = { id: 'c1', type: 'function', function: { name: 'working_directory', arguments: '{}' } };
+    const tool = { role: 'tool', tool_call_id: 'c1', name: 'working_directory', content: 'E:/tmp' };
+    const head = [
+      { role: 'user', content: p },
+      { role: 'assistant', content: null, tool_calls: [tc] },
+      tool,
+    ];
+    await callProxyRaw({ stream: false, messages: [{ role: 'user', content: p }] });
+    // 分支 A
+    await callProxyRaw({ stream: false, messages: [...head, { role: 'assistant', content: 'A2' }, { role: 'user', content: 'A 第三轮' }] });
+    // 分支 B：开头与工具调用完全相同，只有工具结果之后的回答不同
+    await callProxyRaw({ stream: false, messages: [...head, { role: 'assistant', content: 'B2' }, { role: 'user', content: 'B 第三轮' }] });
+    // 各自再走一轮，必须各接各的
+    await callProxyRaw({ stream: false, messages: [...head, { role: 'assistant', content: 'A2' }, { role: 'user', content: 'A 第三轮' }, { role: 'assistant', content: 'A3' }, { role: 'user', content: 'A 第四轮' }] });
+    await callProxyRaw({ stream: false, messages: [...head, { role: 'assistant', content: 'B2' }, { role: 'user', content: 'B 第三轮' }, { role: 'assistant', content: 'B3' }, { role: 'user', content: 'B 第四轮' }] });
+    assert.equal(reqs.length, 5);
+    assert.equal(reqs[1].session_id, reqs[0].session_id, '分支 A 第 2 轮必须续接');
+    assert.notEqual(reqs[2].session_id, reqs[0].session_id, '分支 B 不得接上分支 A 的会话');
+    assert.equal(reqs[3].session_id, reqs[0].session_id, '分支 A 后续轮次必须续接自己的会话');
+    assert.equal(reqs[4].session_id, reqs[2].session_id, '分支 B 后续轮次必须续接自己的会话');
+  }
+
+  // Scenario 34: 注入噪声消息（未闭合的 <system-reminder>）逐轮变化或出现/消失时，骨架指纹必须续接同一会话
+  {
+    const reqs = [];
+    upstreamHandler = (body) => { reqs.push(body); return { chunks: ['好的。'] }; };
+    const p = '骨架指纹开场白';
+    const noiseA = '<system-reminder>\nCurrent DSH file policy: ask.';
+    const noiseB = '<system-reminder>\nCurrent DSH file policy: danger-full-access.';
+    const mark = proxyLogs.length;
+    await callProxyRaw({ stream: false, messages: [{ role: 'user', content: p }] });
+    await callProxyRaw({
+      stream: false,
+      messages: [{ role: 'user', content: p }, { role: 'user', content: noiseA }, { role: 'assistant', content: 'A1' }, { role: 'user', content: '第二轮' }],
+    });
+    // 噪声内容变了
+    await callProxyRaw({
+      stream: false,
+      messages: [
+        { role: 'user', content: p }, { role: 'user', content: noiseB }, { role: 'assistant', content: 'A1' },
+        { role: 'user', content: '第二轮' }, { role: 'assistant', content: 'A2' }, { role: 'user', content: '第三轮' },
+      ],
+    });
+    // 噪声整条消失了
+    await callProxyRaw({
+      stream: false,
+      messages: [
+        { role: 'user', content: p }, { role: 'assistant', content: 'A1' },
+        { role: 'user', content: '第二轮' }, { role: 'assistant', content: 'A2' },
+        { role: 'user', content: '第三轮' }, { role: 'assistant', content: 'A3' }, { role: 'user', content: '第四轮' },
+      ],
+    });
+    assert.equal(reqs.length, 4);
+    assert.equal(reqs[1].session_id, reqs[0].session_id, '第 2 轮必须续接');
+    assert.equal(reqs[2].session_id, reqs[0].session_id, '注入噪声内容变了仍必须续接同一会话');
+    assert.equal(reqs[3].session_id, reqs[0].session_id, '注入噪声整条消失仍必须续接同一会话');
+    const logs = proxyLogs.slice(mark);
+    assert.ok(logs.includes('按骨架指纹续接'), `必须记录骨架指纹续接，实际日志：${logs}`);
+  }
+
+  // Scenario 35: 请求体分块落在多字节字符中间时不得解出乱码 —— 否则同一段历史每轮坏在不同位置，前缀指纹永远对不上
+  {
+    const reqs = [];
+    upstreamHandler = (body) => { reqs.push(body); return { chunks: ['好的。'] }; };
+    const p = '分块解码开场白';
+    const tailMark = '结尾标记「引号」与 emoji 🚀';
+    const filler = '中文字符填充'.repeat(8000); // 约 150KB，够服务端按块投递
+    const assistantText = `${filler}${tailMark}`;
+    const sendChunked = (messages, nth) => new Promise((resolve, reject) => {
+      const buf = Buffer.from(JSON.stringify({ model: 'minimax-m4', stream: false, messages }), 'utf8');
+      // 找一个 3 字节中文字符的首字节，把切点放在它中间（nth 用来让两次请求的切点不同）
+      let cut = -1;
+      let seen = 0;
+      for (let i = 0; i < buf.length - 2; i += 1) {
+        if (buf[i] === 0xE4 && (buf[i + 1] & 0xC0) === 0x80) {
+          seen += 1;
+          if (seen >= nth) { cut = i + 1; break; }
+        }
+      }
+      if (cut < 0) cut = buf.length - 3;
+      const r = http.request({
+        host: '127.0.0.1', port: proxyPort, path: '/v1/chat/completions', method: 'POST',
+        headers: { 'content-type': 'application/json' },
+      }, (res) => {
+        let out = '';
+        res.on('data', (c) => (out += c));
+        res.on('end', () => resolve(out));
+      });
+      r.on('error', reject);
+      r.write(buf.subarray(0, cut));
+      setTimeout(() => { r.write(buf.subarray(cut)); r.end(); }, 40);
+    });
+    await sendChunked([
+      { role: 'user', content: p },
+      { role: 'assistant', content: assistantText },
+      { role: 'user', content: '第二轮' },
+    ], 1);
+    await sendChunked([
+      { role: 'user', content: p },
+      { role: 'assistant', content: assistantText },
+      { role: 'user', content: '第二轮' },
+      { role: 'assistant', content: 'A2' },
+      { role: 'user', content: '第三轮' },
+    ], 500);
+    assert.equal(reqs.length, 2);
+    assert.ok(!reqs[0].content.includes('\uFFFD'), `分块解码不得产生替换字符：${JSON.stringify(reqs[0].content.slice(-120))}`);
+    assert.ok(reqs[0].content.includes('结尾标记'), `压缩历史必须保留结尾标记：${JSON.stringify(reqs[0].content.slice(-160))}`);
+    assert.equal(reqs[1].session_id, reqs[0].session_id, '分块切点不同也必须续接同一会话');
+  }
+
+  console.log('All 34 E2E scenarios passed!');
 } finally {
   const exited = proxy.exitCode !== null ? Promise.resolve() : new Promise((r) => proxy.once('exit', r));
   proxy.kill();
