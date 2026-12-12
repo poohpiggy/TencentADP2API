@@ -1158,7 +1158,42 @@ try {
     assert.ok(r0.content.includes('只剩人话'), `got: ${JSON.stringify(r0.content)}`);
   }
 
-  console.log('All 27 E2E scenarios passed!');
+  // Scenario 29: DSH 注入的噪声用户消息（审批策略变更通知 / 环境元信息 / <ctx> 包壳）不得带偏会话种子与历史前缀
+  {
+    const run = async (prompt, noise) => {
+      const reqs = [];
+      upstreamHandler = (body) => {
+        reqs.push(body);
+        return { chunks: ['好的。'] };
+      };
+      await callProxyRaw({ stream: false, messages: [{ role: 'user', content: prompt }] });
+      await callProxyRaw({
+        stream: false,
+        messages: [
+          ...noise,
+          { role: 'user', content: prompt },
+          { role: 'assistant', content: 'A1' },
+          { role: 'user', content: '第二轮' },
+        ],
+      });
+      assert.equal(reqs.length, 2);
+      assert.equal(reqs[1].session_id, reqs[0].session_id, `Injected noise must not change the conversation seed: ${JSON.stringify(noise)}`);
+    };
+    await run('审批通知种子测试开场白', [
+      { role: 'user', content: 'The user changed the approval policy from "default" to "acceptEdits".' },
+    ]);
+    await run('ctx 包壳通知测试开场白', [
+      { role: 'user', content: '<ctx>Current working directory: E:\\demo</ctx>\nThe user changed the approval policy from "default" to "acceptEdits".' },
+    ]);
+    await run('通知粘在首句后面测试开场白', [
+      { role: 'user', content: 'The user changed the approval policy from "default" to "acceptEdits".\n\n通知粘在首句后面测试开场白' },
+    ]);
+    await run('环境元信息测试开场白', [
+      { role: 'user', content: 'Time sampled while preparing turn: 2026-12-12T03:00:00Z' },
+    ]);
+  }
+
+  console.log('All 28 E2E scenarios passed!');
 } finally {
   const exited = proxy.exitCode !== null ? Promise.resolve() : new Promise((r) => proxy.once('exit', r));
   proxy.kill();

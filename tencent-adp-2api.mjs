@@ -1376,8 +1376,20 @@ const server = http.createServer(async (req, res) => {
       const lastReal = realUser[realUser.length - 1] || '';
 
       const firstUser = nonSystem.find((m) => m?.role === 'user');
+      // DSH 会往历史里注入纯噪声的用户消息：审批策略变更通知、环境元信息、<ctx>/<system-reminder> 包壳。
+      // 它们在轮次之间出现或消失，一旦进了「会话种子」或「历史前缀指纹」，槽位表就整张查不到，
+      // 于是换新会话并重灌 24K 压缩历史。种子与分支表都按归一化文本算，上行内容不动。
+      const stripNotice = (s) => String(s || '')
+        .replace(/The user changed the approval policy from "[^"]*" to "[^"]*"\.?/gi, '')
+        .trim();
+      const branchText = (m) => (m?.role === 'user' ? stripNotice(stripCtx(textOfMsg(m))) : textOfMsg(m));
+      const branchMsgs = nonSystem.filter((m) => {
+        if (m?.role !== 'user') return true;
+        const t = branchText(m);
+        return !!t && !isMeta(t);
+      });
       // 对话种子：用「user + 本次对话的第一句真人提问」定位同一段开头。
-      const firstRealUser = realUser[0] || '';
+      const firstRealUser = realUser.map(stripNotice).find((s) => s && !isMeta(s)) || '';
       const convoRaw = `${body.user || ''}|${firstRealUser || textOfMsg(firstUser) || 'default'}`;
       const convoSeed = crypto.createHash('sha256').update(convoRaw).digest('hex').slice(0, 16);
 
@@ -1385,9 +1397,9 @@ const server = http.createServer(async (req, res) => {
       // 不能按用户提问查 —— 工具循环里连续几轮只是回传工具结果、用户提问并不推进，
       // 按提问查会每轮都撞上「已续接」而判定成另一条分支，每轮重灌整段压缩历史。
       const fp = (s) => crypto.createHash('sha256').update(String(s || '')).digest('hex').slice(0, 16);
-      const sigs = nonSystem.map((m) => JSON.stringify([
+      const sigs = branchMsgs.map((m) => JSON.stringify([
         m?.role || '',
-        textOfMsg(m),
+        branchText(m),
         m?.tool_call_id || '',
         m?.name || '',
         (m?.tool_calls || []).map((tc) => `${tc?.function?.name || ''}:${tc?.function?.arguments || ''}`).join('|'),
@@ -1431,9 +1443,13 @@ const server = http.createServer(async (req, res) => {
           }
         } else {
           sessionKey = newSessionKey();
+          // 换新会话时把「为什么没接上」摊开：本次历史条数与首条、各槽位存了几条 / 是否已被续接 / 是不是别的模型
+          const headMsg = branchMsgs[0];
+          const head = headMsg ? `${headMsg.role || '?'}:${String(branchText(headMsg) || '').slice(0, 60).replace(/\s+/g, ' ')}` : '(空)';
+          const slotInfo = slots.map((s) => `${s.count}条${s.continued ? '已续接' : '未续接'}${s.model !== reqModel ? `/${s.model}` : ''}`).join('、') || '无槽位';
           log(matching.length
-            ? `⚠ 同开头的状态已被别的对话续接过（${reqModel}），本次判定为另一条分支并换新会话续传`
-            : `⚠ 找不到可续接的会话分支（${reqModel}），换新会话续传`);
+            ? `⚠ 同开头的状态已被别的对话续接过（${reqModel}），本次判定为另一条分支并换新会话续传｜本次${sigs.length}条｜槽位${slotInfo}`
+            : `⚠ 找不到可续接的会话分支（${reqModel}），换新会话续传｜本次${sigs.length}条｜首条${head}｜槽位${slotInfo}`);
         }
         slots.push({ count: sigs.length, fp: curFp, sessionKey, model: reqModel, continued: false });
       }
