@@ -163,7 +163,7 @@ AppKey 只有在应用**发布之后**才生效。没发布的话调用会返回
 
 ## 第八步：填进配置
 
-复制 `config.example` 为 `config.txt`（或双击一次 `启动.cmd` 自动生成），在 `[models]` 下面按「**模型名=AppKey**」填入（只建了一个模型就写一行；如果建了 `DeepSeek`、`MiniMax-M4 HighSpeed`、`Kimi` 等多个应用，按行继续往 `[models]` 下面加即可在一个端口里无缝切换；本地模型名是自定的别名，控制台用 `M4-HighSpeed` 时槽位照样叫 `minimax-m4`）：
+复制 `config.example` 为 `config.txt`（或双击一次 `启动.cmd` 自动生成），在 `[models]` 下面按「**模型名=AppKey**」填入（只建了一个模型就写一行；如果建了 `DeepSeek`、`MiniMax-M4-Highspeed`、`Kimi` 等多个应用，按行继续往 `[models]` 下面加即可在一个端口里无缝切换；本地模型名是自定的别名，控制台用 `MiniMax-M4-Highspeed`（模型 ID `minimax-m4-highspeed`）时槽位照样叫 `minimax-m4`）：
 
 ```ini
 [models]
