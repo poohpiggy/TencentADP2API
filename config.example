@@ -6,7 +6,7 @@
 # 必填：一行写一个「模型名=128位AppKey」（获取方式见 README「如何获取 AppKey」）。
 # 只用一个模型就填这一行；有多个模型按行往下加，DSH / 客户端就能从一个端口看到全部模型。
 deepseek-flash=
-# minimax-m4=
+# minimax-m4-highspeed=
 # kimi=
 
 [global]
@@ -31,7 +31,7 @@ COPY_MODE=session
 # NODE=node
 
 # 以下为进阶可选参数（一般保持默认即可）
-# 如需通过纯环境变量传多模型：ADP_MODELS=deepseek-flash=KEY1,minimax-m4=KEY2
+# 如需通过纯环境变量传多模型：ADP_MODELS=deepseek-flash=KEY1,minimax-m4-highspeed=KEY2
 # ADP_MAX_SESSIONS=500
 # 上游多少毫秒一帧都不推就判定断流（默认 90000；空帧期上游一直在推帧，不受影响）
 # ADP_IDLE_MS=90000

@@ -321,7 +321,7 @@ payload.token_count = 6057  (= 2271 + 3786)
 
 ## 2026-12-19 追加实测：`MiniMax-M4-Highspeed` 对照与单流速率上限
 
-> 控制台把 MiniMax 应用在原版 `MiniMax-M4` 与 `MiniMax-M4-Highspeed` 之间切换后，在同一槽位 `minimax-m4` 上补测（测完已切回 `MiniMax-M4-Highspeed`）。除特别注明外均为多 Agent 应用、`session` 模式、独立临时端口起的代理实例（不碰 8848）、`temperature=0`。**旧 `sort.html` 原题原文未存档**，下表复刻题按「单文件排序可视化页面、用 `write` 写入约 8000 字」重建；模型每次输出长度会浮动，绝对耗时不能跨题对比，主要看速率与同题两版对照。
+> 控制台把 MiniMax 应用在原版 `MiniMax-M4` 与 `MiniMax-M4-Highspeed` 之间切换后，在同一 AppKey 槽位上补测（测时本地模型名是 `minimax-m4`，现已随控制台改为 `minimax-m4-highspeed`；测完已切回 `MiniMax-M4-Highspeed`）。除特别注明外均为多 Agent 应用、`session` 模式、独立临时端口起的代理实例（不碰 8848）、`temperature=0`。**旧 `sort.html` 原题原文未存档**，下表复刻题按「单文件排序可视化页面、用 `write` 写入约 8000 字」重建；模型每次输出长度会浮动，绝对耗时不能跨题对比，主要看速率与同题两版对照。
 
 ### 短 / 中 / 长文本（`MiniMax-M4-Highspeed`，除注明外为真 `token_stat`）
 

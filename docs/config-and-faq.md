@@ -9,7 +9,7 @@
 ```ini
 [models]
 deepseek-flash=你的128位AppKey
-# minimax-m4=你的MiniMax应用AppKey
+# minimax-m4-highspeed=你的MiniMax应用AppKey
 # kimi=你的Kimi应用AppKey
 ```
 
@@ -73,8 +73,8 @@ deepseek-flash=你的128位AppKey
 终端日志每次请求都会打印 `req` / `resp`：
 
 ```
-req model=minimax-m4 content=… system=… tools=33 useTools=true stream=true ctx=session
-resp model=minimax-m4 text=… think=… calls=1 clean=0字 usage=1234 is_final=true system=sent
+req model=minimax-m4-highspeed content=… system=… tools=33 useTools=true stream=true ctx=session
+resp model=minimax-m4-highspeed text=… think=… calls=1 clean=0字 usage=1234 is_final=true system=sent
 ```
 
 `usage` 带 `(估算)` 后缀说明平台没给 `success` token_stat，是代理按 2.3 字/token 估的；`is_final=false` 且 `usage=0` 才是没正常收尾。
