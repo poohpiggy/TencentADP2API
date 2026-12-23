@@ -2,6 +2,32 @@
 
 > v1.0.3 里带「实测」字样的条目，数据都来自**旧的单 Agent 对话模式应用**。当前推荐的多 Agent 应用实测见 [控制台模型配置实测记录](console-config-tests.md)。
 
+### v1.0.7
+
+<details><summary><b>修复</b> · 截断后「继续」重读上下文、提前 header 残缺调用、TPM 限流（3 项）</summary>
+
+- **修复**：**MiniMax-M4 截断 / 空回复报错后，发「继续」要重读上下文** —— 报错路径原本会删掉上游会话绑定，下一轮于是重灌 `flattenCompact` 压缩历史，且其中旧工具结果被预先砍到 600 字，模型看不到工具引用的内容只能重读。现在请求开始前记下原上游会话，`emptyAll` / 截断调用报错或限流失败时恢复它（400400 已换过新会话则维持删除），下一轮「继续」直接接着原会话；新会话首轮与 460502 等错误行为不变。**实测**（mock 上游）：持续截断后第三轮「继续」断言 `session_id` 等于首轮原会话、未重灌历史（Scenario 40）。**真实 MiniMax 上游截断后原会话能否直接续接尚未真实验证**
+- **修复**：**工具调用在流式阶段已下发 header 却被截断时，直接留下空参数占位并报 `finish_reason=length`** —— 原先只有尾巴残留半截标记才走 `ADP_CALL_CONTINUE_RETRIES`。现在「发过工具名 header 但收尾无完整调用」也先自动要求重出完整调用，仍失败才补 `{}` / `}` 并报 `length`（Scenario 8 / 39）
+- **修复**：**`460701 ErrCorpResourceLimitTPM` 不进入限流重试** —— 这是账号级 TPM（每分钟 token）配额限流，平台界面可能显示成「达到并发上限」。现在并入限流判定，按 `AppKey` 以更长冷却退避重试（`ADP_RETRY_BASE_MS` 6 倍起步，默认 15 秒，最长 60 秒），日志标注「TPM 配额」（Scenario 37）
+
+</details>
+
+<details><summary><b>改进</b> · 紧凑历史保留工具结果、带尾巴的 task_done、动态 usage（3 项）</summary>
+
+- **改进**：**`flattenCompact` 总长在 24K 预算内时也预先截断旧工具结果** —— 现在先按完整内容渲染，只有超过预算才逐档收紧较早的工具结果与调用参数（最近 6 条始终完整），兜底 head + 尾部切片；预算内旧工具输出原样保留（Scenario 41）
+- **改进**：**`task_done` 裸 JSON 后面带短文字时不解包** —— 放宽为只要求 JSON 之后非空白尾巴 ≤200 字，并跳过反引号 / 围栏代码区域里的 `{...}` 示例，代码示例原样保留（Scenario 38）
+- **改进**：**usage 估算固定按 2.3 字/token，纯中文偏低** —— 现在按 CJK 字符占比在 2.3（代码/英文）与 1.76（纯中文）之间动态插值，`prompt_tokens` 用整段历史加 system，`completion_tokens` 同时算正文与思考（Scenario 42）
+
+</details>
+
+<details><summary><b>清理</b> · 死分支、测试模型名与文案（3 项）</summary>
+
+- **清理**：删除 `flattenCompact` 里走不到的 `[系统]` 分支（调用方只传非 system 消息）
+- **清理**：回归测试的 mock 模型名统一为 `minimax-m4-highspeed`，并补充 `ADP_RETRY_BASE_MS=10` 让限流测试加速
+- **清理**：`tests/regression.mjs` 结尾固定写死的「35 scenarios」改为「All E2E scenarios passed!」；同步文档与 HANDOFF
+
+</details>
+
 ### v1.0.6
 
 <details><summary><b>修复</b> · 裸 toolcall 标签在正文里一律剥除（1 项）</summary>

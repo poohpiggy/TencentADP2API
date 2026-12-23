@@ -240,16 +240,20 @@ function releaseSlot(g) {
   schedulePump(g);
 }
 
-function triggerRateLimitCooldown(g) {
+function triggerRateLimitCooldown(g, isTpm = false) {
   g.rateLimitStreak++;
   const exp = Math.min(g.rateLimitStreak - 1, 3);
   const jitter = Math.floor(Math.random() * 600);
-  const backoff = Math.min(20000, RETRY_BASE_MS * (2 ** exp)) + jitter;
+  // 460701 ErrCorpResourceLimitTPM 是账号级每分钟 token 配额限流，恢复比 460011 并发限流慢，起步和上限都放大
+  const base = isTpm ? RETRY_BASE_MS * 6 : RETRY_BASE_MS;
+  const cap = isTpm ? 60000 : 20000;
+  const backoff = Math.min(cap, base * (2 ** exp)) + jitter;
   g.cooldownUntil = Math.max(g.cooldownUntil, Date.now() + backoff);
   return backoff;
 }
 
-const isRateLimitText = (code, msg) => String(code) === '460011' || /460011|并发|频率|rate\s*limit/i.test(String(msg || ''));
+const isTpmLimitText = (code, msg) => String(code) === '460701' || /460701|ErrCorpResourceLimitTPM/i.test(`${code || ''} ${msg || ''}`);
+const isRateLimitText = (code, msg) => String(code) === '460011' || /460011|并发|频率|rate\s*limit/i.test(String(msg || '')) || isTpmLimitText(code, msg);
 
 function sseSplitter() {
   let buf = '';
@@ -310,11 +314,11 @@ function flatten(msgs) {
   return parts.join('\n\n');
 }
 
-/** 紧凑版历史拍平：用于重启后新会话续传与救场重试，保留首句任务和最近几轮，较早的工具输出自动截断防膨胀 */
+/** 紧凑版历史拍平：用于重启后新会话续传与救场重试，保留首句任务和最近几轮；只有整段超出预算时才压缩较早的工具输出 */
 function flattenCompact(msgs, maxChars = 24000) {
   const list = Array.isArray(msgs) ? msgs : [];
   const keepRecent = 6;
-  const parts = [];
+  const entries = [];
   for (let i = 0; i < list.length; i++) {
     const m = list[i];
     const role = String(m?.role || 'user');
@@ -326,37 +330,67 @@ function flattenCompact(msgs, maxChars = 24000) {
         .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '')
         .trim();
       if (!txt || /^(time sampled|browser time zone|current working directory|current dsh file policy|you are the root agent|# current)/i.test(txt)) continue;
+      entries.push({ role: 'user', isRecent, txt });
+      continue;
     }
     if (role === 'assistant') {
-      const tc = Array.isArray(m?.tool_calls) && m.tool_calls.length
+      const calls = Array.isArray(m?.tool_calls) && m.tool_calls.length
         ? m.tool_calls.map((c) => {
             const fn = c?.function || {};
-            let rawArgs = fn.arguments || '{}';
-            if (!isRecent && rawArgs.length > 400) rawArgs = rawArgs.slice(0, 400) + `...（已省略 ${rawArgs.length - 400} 字）`;
-            let args = rawArgs;
-            try { args = JSON.parse(rawArgs); } catch { /* 保持原串 */ }
-            return `<toolcall>\n${JSON.stringify({ name: fn.name || '', arguments: args })}\n</toolcall>`;
-          }).join('\n')
-        : '';
-      const combined = [txt, tc].filter(Boolean).join('\n');
-      if (combined) parts.push(`[助手]\n${combined}`);
+            return { name: fn.name || '', rawArgs: fn.arguments || '{}' };
+          })
+        : [];
+      if (txt || calls.length) entries.push({ role: 'assistant', isRecent, txt, calls });
       continue;
     }
     if (!txt) continue;
-    if (role === 'tool') {
-      if (!isRecent && txt.length > 600) txt = txt.slice(0, 600) + `\n...（已省略 ${txt.length - 600} 字）`;
-      parts.push(`[工具结果 ${m?.name || m?.tool_call_id || ''}]\n${txt}`);
-    } else if (role === 'system') {
-      parts.push(`[系统]\n${txt}`);
-    } else {
-      parts.push(`[用户]\n${txt}`);
-    }
+    if (role === 'tool') entries.push({ role: 'tool', isRecent, txt, label: m?.name || m?.tool_call_id || '' });
+    else entries.push({ role: 'user', isRecent, txt });
   }
-  const joined = parts.join('\n\n');
-  if (joined.length <= maxChars) return joined;
-  const head = parts[0] || '';
+  const render = (toolCap, argCap) => entries.map((e) => {
+    if (e.role === 'assistant') {
+      const tc = e.calls.map((c) => {
+        let rawArgs = c.rawArgs;
+        if (!e.isRecent && rawArgs.length > argCap) rawArgs = rawArgs.slice(0, argCap) + `...（已省略 ${rawArgs.length - argCap} 字）`;
+        let args = rawArgs;
+        try { args = JSON.parse(rawArgs); } catch { /* 保持原串 */ }
+        return `<toolcall>\n${JSON.stringify({ name: c.name, arguments: args })}\n</toolcall>`;
+      }).join('\n');
+      const combined = [e.txt, tc].filter(Boolean).join('\n');
+      return combined ? `[助手]\n${combined}` : '';
+    }
+    if (e.role === 'tool') {
+      let body = e.txt;
+      if (!e.isRecent && body.length > toolCap) body = body.slice(0, toolCap) + `\n...（已省略 ${body.length - toolCap} 字）`;
+      return `[工具结果 ${e.label}]\n${body}`;
+    }
+    return `[用户]\n${e.txt}`;
+  }).filter(Boolean);
+  const fullParts = render(Infinity, Infinity);
+  const full = fullParts.join('\n\n');
+  if (full.length <= maxChars) return full;
+  // 超预算时逐档收紧较早的工具输出 / 调用参数，尽量在 24K 内多留住工具引用内容，最后才退回首尾截断
+  for (const [toolCap, argCap] of [[6000, 3000], [3000, 1500], [1500, 800], [800, 400], [400, 200], [150, 100]]) {
+    const joined = render(toolCap, argCap).join('\n\n');
+    if (joined.length <= maxChars) return joined;
+  }
+  const head = fullParts[0] || '';
   const tailBudget = Math.max(4000, maxChars - head.length - 60);
-  return `${head}\n\n...（更早历史已压缩）...\n\n${joined.slice(-tailBudget)}`;
+  return `${head}\n\n...（更早历史已压缩）...\n\n${full.slice(-tailBudget)}`;
+}
+
+/** 估算字/token 比例：代码/HTML 为主 ≈2.3，纯中文实测 ≈1.76，按 CJK 字符占比线性插值 */
+function estimateCharsPerToken(s) {
+  const str = String(s || '');
+  if (!str.length) return 2.3;
+  let cjk = 0;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if ((c >= 0x3000 && c <= 0x303f) || (c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff)
+      || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef)) cjk++;
+  }
+  const share = Math.min(1, cjk / str.length);
+  return 2.3 - (2.3 - 1.76) * share;
 }
 
 /** 与 extractCalls() 里 clean 的收尾处理保持一致（压掉 3+ 换行再 trim），用于比较
@@ -879,16 +913,29 @@ const isEchoOf = (c, content) => c === content || normEcho(c) === normEcho(conte
 
 /** 平台偶尔把 task_done 的原始调用 JSON（{"success":true,"final_response":"…"}）当正文推回来，
  *  解出 final_response 的值再给客户端，别把裸 JSON 壳丢出去。
- *  只认「JSON 对象后面再无内容」的情况 —— 正文里用反引号举例的形状原样保留。 */
+ *  JSON 后面只允许空白或短尾巴（≤200 字），反引号/围栏代码里的例子原样保留。 */
 function unwrapTaskDoneJson(s) {
   const t = String(s || '');
+  const codeRanges = [];
+  {
+    let off = 0;
+    for (const p of splitCodeSpans(t)) {
+      if (p.code) codeRanges.push([off, off + p.text.length]);
+      off += p.text.length;
+    }
+  }
+  const inCode = (idx) => codeRanges.some(([a, b]) => idx >= a && idx < b);
   for (let i = t.indexOf('{'), n = 0; i >= 0 && n < 20; i = t.indexOf('{', i + 1), n++) {
+    if (inCode(i)) continue;
     const end = matchBrace(t, i);
-    if (end < 0 || t.slice(end).trim() !== '') continue;
+    if (end < 0) continue;
+    const before = t.slice(0, i);
+    const after = t.slice(end);
+    if (after.trim().length > 200) continue;
     let obj;
     try { obj = JSON.parse(t.slice(i, end)); } catch { continue; }
     if (obj && typeof obj.final_response === 'string' && obj.success !== undefined) {
-      return t.slice(0, i) + obj.final_response;
+      return before + obj.final_response + after;
     }
   }
   return t;
@@ -929,6 +976,7 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
   if (!r.ok) {
     const rawErr = (await r.text().catch(() => '')).slice(0, 200);
     const err = new Error(`上游 HTTP ${r.status}: ${rawErr}`);
+    if (isTpmLimitText(r.status, rawErr)) err.tpmLimit = true;
     if (r.status === 429 || isRateLimitText(r.status, rawErr)) {
       err.isRateLimit = true;
       err.code = r.status;
@@ -994,6 +1042,7 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
         }
         const err = new Error(errCode ? `${errCode} ${errMsg}` : errMsg);
         if (errCode !== '') err.upstreamCode = String(errCode);
+        if (isTpmLimitText(errCode, errMsg)) err.tpmLimit = true;
         if (isRateLimitText(errCode, errMsg)) {
           err.isRateLimit = true;
           err.code = errCode || '460011';
@@ -1144,12 +1193,14 @@ async function chatWithGate(opts) {
       return res;
     } catch (e) {
       if (e?.isRateLimit && !emittedText && attempt < MAX_RETRIES) {
-        const backoff = triggerRateLimitCooldown(gate);
-        log(`⚠ [${opts.modelLabel || 'upstream'}] 上游限流 (${e.code || '460011'})，冷却 ${backoff}ms 后第 ${attempt + 1}/${MAX_RETRIES} 次重试`);
+        const isTpm = !!(e?.tpmLimit || isTpmLimitText(e?.code, e?.message));
+        const backoff = triggerRateLimitCooldown(gate, isTpm);
+        log(`⚠ [${opts.modelLabel || 'upstream'}] 上游${isTpm ? ' TPM 配额' : ''}限流 (${e.code || (isTpm ? '460701' : '460011')})，冷却 ${backoff}ms 后第 ${attempt + 1}/${MAX_RETRIES} 次重试`);
         continue;
       }
       if ((String(e?.upstreamCode) === '400400' || /\b400400\b/.test(e?.message || '')) && !emittedText && sessionResetRetries < SESSION_RESET_RETRIES) {
         sessionResetRetries++;
+        opts.onSessionReset?.();
         log(`⚠ [${opts.modelLabel || 'upstream'}] 上游返回 400400（会话异常或历史过大），自动换新会话并灌入压缩上下文重试（${sessionResetRetries}/${SESSION_RESET_RETRIES}）`);
         curContent = opts.fullContent || opts.content;
         freshSession = true;
@@ -1663,6 +1714,9 @@ const server = http.createServer(async (req, res) => {
     // 实测：平台不会把 system_role 存进会话，漏发一轮模型就恢复默认人格。
     // 所以每轮都必须发，这里不做"只发一次"的优化。
     const systemToSend = systemRole;
+    // 救场重试会临时换新会话；最终若仍然失败，优先恢复这个原会话，下一轮「继续」能接着原上下文，不用重灌压缩历史
+    const originalSessionId = (MODE === 'session' && sessionKey) ? sessions.get(sessionKey) : undefined;
+    let sessionResetHappened = false;
 
     // 调试用：把客户端发来的 system 原文落盘，方便导入到别处
     if (ENV.COPY_DUMP_SYSTEM === '1' && systemRole) {
@@ -1914,6 +1968,7 @@ const server = http.createServer(async (req, res) => {
         modelLabel: reqModel,
         live,
         signal: ac.signal,
+        onSessionReset: () => { sessionResetHappened = true; },
         onText: (d, full) => {
           if (!stream) return;
           markContent();
@@ -2095,15 +2150,22 @@ const server = http.createServer(async (req, res) => {
       // 工具调用的 JSON 被上游写到一半截断、尾巴整段被丢弃时，自动换新会话要求重新输出完整调用。
       // 现有 isTruncatedCall 要求「没有 usage 且没有 is_final」，覆盖不到「上游正常收尾但调用没写完」这种
       // （实测 usage=28874、is_final=true 时调用照样被截断）。客户端已经收到过正文就不重试，避免重复回答。
+      // 另外，流式提前发过工具名 header 的调用若最终没通过校验（被截断/整段丢弃），也走这条重试，
+      // 避免只给客户端留一个空参数调用 + finish_reason=length。
       for (let cTry = 0; cTry < CALL_CONTINUE_RETRIES && useTools && !finalCalls.length && !sentText; cTry++) {
         const tailPrefix = sentText.slice(sentText.lastIndexOf('\n') + 1);
         const quoteEnd = quotedTailEnd(tailPrefix, pendingText);
         const mark = findLeftoverMark(pendingText, quoteEnd);
-        if (!mark) break;
-        log(`⚠ 工具调用的 JSON 被上游截断、尾巴整段丢弃（${pendingText.length} 字），自动换新会话要求重新输出完整调用（${cTry + 1}/${CALL_CONTINUE_RETRIES}）`);
+        const earlyDropped = earlyEmitted.length > 0;
+        if (!mark && !earlyDropped) break;
+        log(mark
+          ? `⚠ 工具调用的 JSON 被上游截断、尾巴整段丢弃（${pendingText.length} 字），自动换新会话要求重新输出完整调用（${cTry + 1}/${CALL_CONTINUE_RETRIES}）`
+          : `⚠ 提前发过 header 的工具调用（${earlyEmitted[0]?.name || '?'}）被截断或未通过校验，自动换新会话要求重新输出完整调用（${cTry + 1}/${CALL_CONTINUE_RETRIES}）`);
         if (stream) {
           res.write(`data: ${JSON.stringify(mk({
-            reasoning_content: '\n\n[代理提示：模型上一轮的工具调用写到一半被平台截断，整段输出已丢弃，正在自动要求重新输出完整调用…]\n\n',
+            reasoning_content: mark
+              ? '\n\n[代理提示：模型上一轮的工具调用写到一半被平台截断，整段输出已丢弃，正在自动要求重新输出完整调用…]\n\n'
+              : '\n\n[代理提示：工具调用被平台截断未通过校验，正在自动要求重新输出完整调用…]\n\n',
           }))}\n\n`);
         }
         pendingText = '';
@@ -2114,7 +2176,7 @@ const server = http.createServer(async (req, res) => {
         const toolHint = early0 ? `请重新调用同一个工具 ${early0.name}，` : '请重新调用工具，';
         result = await chatWithGate({
           ...callOpts,
-          content: `${base}\n\n[系统提示：上一轮你的 <toolcall> 工具调用 JSON 写到一半就被平台截断了，代理没能解析出任何有效调用，整段输出已丢弃。${toolHint}这次必须输出一个**完整、JSON 闭合**的 <toolcall>{"name":"工具名","arguments":{...}}</toolcall>；如果单次写不完，就先把参数精简到能一次写完，再分多轮用 edit 补细节，严禁再输出半截 JSON。]`,
+          content: `${base}\n\n[系统提示：上一轮你的 <toolcall> 工具调用${mark ? ' JSON 写到一半就被平台截断了' : '输出到一半就被平台截断（未通过校验）'}，代理没能解析出任何有效调用，整段输出已丢弃。${toolHint}这次必须输出一个**完整、JSON 闭合**的 <toolcall>{"name":"工具名","arguments":{...}}</toolcall>；如果单次写不完，就先把参数精简到能一次写完，再分多轮用 edit 补细节，严禁再输出半截 JSON。]`,
           freshSession: true,
         });
         ({ finalCalls, finalText, shells } = parseResult(result));
@@ -2131,9 +2193,9 @@ const server = http.createServer(async (req, res) => {
       }
 
       // 平台长任务正常收尾时不给 success token_stat（实测短/中等任务给、长任务不给），
-      // 这时按实测字/token 比例估算，避免客户端拿到全 0 的 usage。
-      // 输出比例实测 8 次真 token_stat：2.08 / 2.12 / 2.24 / 2.25 / 2.32 / 2.33 / 2.54 / 2.94，
-      // 均值 2.35，取 2.3（误差约 ±20%；代码类内容偏高，实测到过 2.94）。
+      // 这时按字/token 比例估算，避免客户端拿到全 0 的 usage。
+      // 比例按 CJK 字符占比插值：代码/HTML 为主 ≈2.3（实测 8 次真 token_stat 2.08～2.94，均值 2.35），
+      // 纯中文散文 6 轮实测均值 1.763（加权 1.769），固定用 2.3 会把纯中文 completion 估低约 25%。
       // prompt 按 fullContent（flattenCompact 后的整段历史）加本轮要发的 system 估算 ——
       // OpenAI 语义下 prompt_tokens 就是模型这一轮看到的全部，session 模式下上游会话里留着的历史也算在内。
       // 估不到的是平台侧自己注入的系统提示：平台 input_count 实测能差 120 倍
@@ -2141,8 +2203,10 @@ const server = http.createServer(async (req, res) => {
       const estimated = !result.usage && result.sawFinal;
       const usage = result.usage || (estimated
         ? (() => {
-          const promptTokens = Math.round(((callOpts.fullContent || content).length + (systemToSend ? systemToSend.length : 0)) / 2.3);
-          const completionTokens = Math.round((result.text.length + result.think.length) / 2.3);
+          const promptText = (callOpts.fullContent || content) + (systemToSend || '');
+          const completionText = result.text + result.think;
+          const promptTokens = Math.round(promptText.length / estimateCharsPerToken(promptText));
+          const completionTokens = Math.round(completionText.length / estimateCharsPerToken(completionText));
           return { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens };
         })()
         : { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 });
@@ -2172,8 +2236,15 @@ const server = http.createServer(async (req, res) => {
       const emptyAll = !finalText.trim() && !finalCalls.length && !sentText && !earlyEmitted.length;
       if (emptyAll || truncatedToolCall) {
         if (MODE === 'session' && sessionKey) {
-          sessions.delete(sessionKey);
-          sessionTurns.delete(sessionKey);
+          if (originalSessionId && !sessionResetHappened) {
+            // 截断/空回复只是这一轮没答完，原上游会话里的完整上下文还在：
+            // 保留它，用户发「继续」时能接着原上下文，不用换新会话重灌压缩历史导致重读文件
+            sessions.set(sessionKey, originalSessionId);
+            log(`↺ 保留原上游会话 ${sessionKey}（下一轮可接着原上下文继续，不重灌压缩历史）`);
+          } else {
+            sessions.delete(sessionKey);
+            sessionTurns.delete(sessionKey);
+          }
         }
         const msg = truncatedToolCall
           ? `上游在工具调用输出到 ${result.text.length} 字时被平台截断（未闭合，无 usage），建议让模型先写骨架再分次 edit 补充`
@@ -2289,8 +2360,14 @@ const server = http.createServer(async (req, res) => {
     } catch (e) {
       if (e.name === 'AbortError' || ac.signal.aborted) return;
       if (MODE === 'session' && sessionKey) {
-        sessions.delete(sessionKey);
-        sessionTurns.delete(sessionKey);
+        if (originalSessionId && e?.isRateLimit && !sessionResetHappened) {
+          // 限流（含 460701 TPM）时上游没处理这一轮，原会话没被污染，保留给下一轮接着用
+          sessions.set(sessionKey, originalSessionId);
+          log(`↺ 保留原上游会话 ${sessionKey}（限流未消耗会话上下文）`);
+        } else {
+          sessions.delete(sessionKey);
+          sessionTurns.delete(sessionKey);
+        }
       }
       log('chat error:', e.message);
       const errObj = e?.isRateLimit

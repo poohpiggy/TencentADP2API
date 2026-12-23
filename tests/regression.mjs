@@ -135,9 +135,10 @@ const proxy = spawn(process.execPath, [path.join(scratchDir, 'tencent-adp-2api.m
     ...process.env,
     PORT: String(proxyPort),
     HOST: '127.0.0.1',
-    ADP_MODELS: 'minimax-m4=dummy_key_123456',
-    ADP_MODEL: 'minimax-m4',
+    ADP_MODELS: 'minimax-m4-highspeed=dummy_key_123456',
+    ADP_MODEL: 'minimax-m4-highspeed',
     COPY_MODE: 'session',
+    ADP_RETRY_BASE_MS: '10',
     ADP_SSE_URL: `http://127.0.0.1:${upstreamPort}/sse`,
   },
   stdio: ['ignore', 'pipe', 'pipe'],
@@ -169,7 +170,7 @@ async function callProxyRaw({ stream = true, messages, useTools = true, customTo
   const r = await fetch(`http://127.0.0.1:${proxyPort}/v1/chat/completions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model: 'minimax-m4', stream, ...(useTools ? { tools: customTools || tools } : {}), messages }),
+    body: JSON.stringify({ model: 'minimax-m4-highspeed', stream, ...(useTools ? { tools: customTools || tools } : {}), messages }),
   });
   if (!stream) return { status: r.status, body: await r.json() };
   const txt = await r.text();
@@ -177,6 +178,7 @@ async function callProxyRaw({ stream = true, messages, useTools = true, customTo
   let reasoning = '';
   let finish = null;
   let error = null;
+  let usage = null;
   const toolCalls = new Map();
   for (const frame of txt.split('\n\n')) {
     const line = frame.split('\n').find((l) => l.startsWith('data:'));
@@ -185,6 +187,7 @@ async function callProxyRaw({ stream = true, messages, useTools = true, customTo
     if (payload === '[DONE]') continue;
     const j = JSON.parse(payload);
     if (j.error) error = j.error;
+    if (j.usage) usage = j.usage;
     const ch = j.choices?.[0];
     if (!ch) continue;
     if (ch.finish_reason) finish = ch.finish_reason;
@@ -197,7 +200,7 @@ async function callProxyRaw({ stream = true, messages, useTools = true, customTo
       toolCalls.set(tc.index, cur);
     }
   }
-  return { status: r.status, content, reasoning, finish, error, toolCalls: [...toolCalls.values()] };
+  return { status: r.status, content, reasoning, finish, error, usage, toolCalls: [...toolCalls.values()] };
 }
 
 async function callProxy({ stream = true, prompt = '设计体素场景' }) {
@@ -323,7 +326,7 @@ try {
     assert.equal(res.toolCalls[0].name, 'write');
   }
 
-  // Scenario 8: Truncated <toolcall> WITH earlyEmitted -> truncated retry outputs promise -> closes early JSON cleanly with length
+  // Scenario 8: Truncated <toolcall> WITH earlyEmitted -> truncated retry outputs promise -> CALL_CONTINUE retries once, still promise -> closes early JSON cleanly with length
   {
     const reqs = [];
     upstreamHandler = (body) => {
@@ -338,7 +341,7 @@ try {
       return { chunks: ['正在把内容写入 big.html，请稍候。'] };
     };
     const res = await callProxy({ stream: true, prompt: '帮我做一个体素场景8' });
-    assert.equal(reqs.length, 2);
+    assert.equal(reqs.length, 3, 'truncated retry + CALL_CONTINUE retry must both run');
     assert.equal(res.finish, 'length');
     assert.doesNotThrow(() => JSON.parse(res.toolCalls[0].arguments));
   }
@@ -1356,7 +1359,7 @@ try {
     const filler = '中文字符填充'.repeat(8000); // 约 150KB，够服务端按块投递
     const assistantText = `${filler}${tailMark}`;
     const sendChunked = (messages, nth) => new Promise((resolve, reject) => {
-      const buf = Buffer.from(JSON.stringify({ model: 'minimax-m4', stream: false, messages }), 'utf8');
+      const buf = Buffer.from(JSON.stringify({ model: 'minimax-m4-highspeed', stream: false, messages }), 'utf8');
       // 找一个 3 字节中文字符的首字节，把切点放在它中间（nth 用来让两次请求的切点不同）
       let cut = -1;
       let seen = 0;
@@ -1447,7 +1450,183 @@ try {
     assert.notEqual(reqs[reqs.length - 1].session_id, firstSession, '只共享短尾巴的另一段对话不得误接');
   }
 
-  console.log('All 35 E2E scenarios passed!');
+  // Scenario 37: 460701 ErrCorpResourceLimitTPM 必须按限流退避重试并恢复（更长冷却）
+  {
+    const reqs = [];
+    upstreamHandler = (body) => {
+      reqs.push(body);
+      if (reqs.length === 1) {
+        return {
+          rawFrames: [
+            'event: error\ndata: {"type":"error","payload":{"error":{"code":460701,"message":"ErrCorpResourceLimitTPM 达到并发上限"}}}\n\n',
+          ],
+        };
+      }
+      return { chunks: ['TPM 限流重试成功。'] };
+    };
+    const res = await callProxyRaw({
+      stream: true,
+      messages: [{ role: 'user', content: '测试460701 TPM限流重试' }],
+    });
+    assert.equal(reqs.length, 2);
+    assert.equal(res.content, 'TPM 限流重试成功。');
+    assert.ok(proxyLogs.includes('TPM 配额') && proxyLogs.includes('460701'), '日志应标明 460701 TPM 限流');
+  }
+
+  // Scenario 38: task_done 原始 JSON 不在末尾（带短尾巴）也要解包；反引号/围栏里的示例原样保留
+  {
+    const shell = JSON.stringify({ success: true, final_response: '解包后的正文' });
+    upstreamHandler = () => ({ chunks: [`前缀说明\n${shell}\n尾巴说明`] });
+    const r1 = await callProxyRaw({
+      stream: false,
+      useTools: false,
+      messages: [{ role: 'user', content: '测试task_done带尾巴解包' }],
+    });
+    assert.equal(r1.body.choices[0].message.content, '前缀说明\n解包后的正文\n尾巴说明');
+
+    const inlineEx = '示例：`' + shell + '`\n这样写。';
+    upstreamHandler = () => ({ chunks: [inlineEx] });
+    const r2 = await callProxyRaw({
+      stream: false,
+      useTools: false,
+      messages: [{ role: 'user', content: '测试行内代码示例不解包' }],
+    });
+    assert.equal(r2.body.choices[0].message.content, inlineEx);
+
+    const fenceEx = '```json\n' + shell + '\n```\n尾巴。';
+    upstreamHandler = () => ({ chunks: [fenceEx] });
+    const r3 = await callProxyRaw({
+      stream: false,
+      useTools: false,
+      messages: [{ role: 'user', content: '测试围栏代码示例不解包' }],
+    });
+    assert.equal(r3.body.choices[0].message.content, fenceEx);
+  }
+
+  // Scenario 39: 提前发过 header 的调用被截断后又只回空头预告 -> CALL_CONTINUE 再重试一次，拿到完整调用
+  {
+    const reqs = [];
+    upstreamHandler = (body) => {
+      reqs.push(body);
+      if (reqs.length === 1) {
+        return {
+          usage: false,
+          isFinal: false,
+          chunks: ['<toolcall>{"name":"write","arguments":{"file_path":"rec.html","content":"' + 'x'.repeat(600)],
+        };
+      }
+      if (reqs.length === 2) return { chunks: ['正在把内容写入 rec.html，请稍候。'] };
+      return { chunks: ['<toolcall>{"name":"write","arguments":{"file_path":"rec.html","content":"<html>ok</html>"}}</toolcall>'] };
+    };
+    const res = await callProxy({ stream: true, prompt: '帮我恢复被截断的工具调用39' });
+    assert.equal(reqs.length, 3);
+    assert.equal(res.finish, 'tool_calls');
+    assert.equal(res.toolCalls.length, 1);
+    assert.equal(res.toolCalls[0].name, 'write');
+    const args = JSON.parse(res.toolCalls[0].arguments);
+    assert.equal(args.file_path, 'rec.html');
+    assert.equal(args.content, '<html>ok</html>');
+  }
+
+  // Scenario 40: 截断报错后保留原上游会话，下一轮「继续」接着原会话，不重灌压缩历史
+  {
+    const reqs = [];
+    upstreamHandler = (body) => {
+      reqs.push(body);
+      if (body.content.includes('做个大文件')) {
+        return {
+          usage: false,
+          isFinal: false,
+          chunks: ['<toolcall>{"name":"write","arguments":{"file_path":"big.html","content":"' + 'y'.repeat(700)],
+        };
+      }
+      if (body.content.includes('继续')) return { chunks: ['好的继续。'] };
+      if (body.content.includes('第一轮正常回答')) return { chunks: ['好的继续。'] };
+      return { chunks: ['第一轮正常回答。'] };
+    };
+    const p = '会话保留测试开场';
+    const first = await callProxyRaw({
+      stream: false,
+      useTools: true,
+      messages: [{ role: 'user', content: p }],
+    });
+    assert.equal(first.status, 200);
+    const s0 = reqs[0].session_id;
+
+    const base = [
+      { role: 'user', content: p },
+      { role: 'assistant', content: '第一轮正常回答。' },
+      { role: 'user', content: '做个大文件' },
+    ];
+    const bad = await callProxyRaw({ stream: false, useTools: true, messages: base });
+    assert.equal(bad.status, 502);
+    assert.ok(bad.body.error.message.includes('截断'), `应报截断错误: ${JSON.stringify(bad.body)}`);
+    const beforeContinue = reqs.length;
+    assert.ok(beforeContinue >= 2);
+
+    const cont = await callProxyRaw({
+      stream: false,
+      useTools: true,
+      messages: [...base, { role: 'user', content: '继续' }],
+    });
+    assert.equal(cont.status, 200);
+    const lastReq = reqs[reqs.length - 1];
+    assert.equal(lastReq.session_id, s0, '「继续」必须接着原上游会话');
+    assert.ok(!lastReq.content.includes('第一轮正常回答'), '不该重灌压缩历史');
+  }
+
+  // Scenario 41: 紧凑历史在预算内必须保留较早的完整工具结果（不再预先砍成 600 字）
+  {
+    const reqs = [];
+    upstreamHandler = (body) => { reqs.push(body); return { chunks: ['好的。'] }; };
+    const bigTool = '工具内容开头' + 'A'.repeat(2000) + '工具内容结尾';
+    const callMsg = (id, file) => ({
+      role: 'assistant', content: null,
+      tool_calls: [{ id, type: 'function', function: { name: 'write', arguments: JSON.stringify({ file_path: file, content: 'B'.repeat(500) }) } }],
+    });
+    const messages = [
+      { role: 'user', content: '紧凑历史保留测试' },
+      callMsg('c1', 'a.txt'),
+      { role: 'tool', tool_call_id: 'c1', name: 'write', content: bigTool },
+      callMsg('c2', 'b.txt'),
+      { role: 'tool', tool_call_id: 'c2', name: 'write', content: '第二条结果' },
+      callMsg('c3', 'c.txt'),
+      { role: 'tool', tool_call_id: 'c3', name: 'write', content: '第三条结果' },
+      callMsg('c4', 'd.txt'),
+      { role: 'tool', tool_call_id: 'c4', name: 'write', content: '第四条结果' },
+      { role: 'user', content: '现在继续' },
+    ];
+    await callProxyRaw({ stream: false, useTools: true, messages });
+    assert.ok(reqs[0].content.includes('工具内容结尾'), '预算内的较早工具结果必须完整保留');
+    assert.ok(!reqs[0].content.includes('已省略'), '没超预算不该出现省略标记');
+  }
+
+  // Scenario 42: usage 估算按 CJK 占比插值（纯中文 ≈1.76 字/token，纯英文/代码 ≈2.3）
+  {
+    const zh = '中文测试内容'.repeat(30); // 180 个汉字
+    upstreamHandler = () => ({ chunks: [zh], usage: false, isFinal: true });
+    const rZh = await callProxyRaw({
+      stream: false,
+      useTools: false,
+      messages: [{ role: 'user', content: '中文估算测试' }],
+    });
+    assert.equal(rZh.body.choices[0].message.content, zh);
+    const ctZh = rZh.body.usage.completion_tokens;
+    assert.ok(Math.abs(ctZh - Math.round(180 / 1.76)) <= 2, `纯中文 completion 估算应接近 102，实际 ${ctZh}`);
+
+    const ascii = 'abcdefghij'.repeat(23); // 230 个 ASCII 字符
+    upstreamHandler = () => ({ chunks: [ascii], usage: false, isFinal: true });
+    const rEn = await callProxyRaw({
+      stream: false,
+      useTools: false,
+      messages: [{ role: 'user', content: 'ascii estimate test' }],
+    });
+    assert.equal(rEn.body.choices[0].message.content, ascii);
+    const ctEn = rEn.body.usage.completion_tokens;
+    assert.ok(Math.abs(ctEn - Math.round(230 / 2.3)) <= 2, `纯英文 completion 估算应接近 100，实际 ${ctEn}`);
+  }
+
+  console.log('All E2E scenarios passed!');
 } finally {
   const exited = proxy.exitCode !== null ? Promise.resolve() : new Promise((r) => proxy.once('exit', r));
   proxy.kill();

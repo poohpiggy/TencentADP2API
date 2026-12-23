@@ -45,8 +45,8 @@ deepseek-flash=你的128位AppKey
 | `ADP_THROTTLE` | `5` | 上游分片节流（毫秒），调大更省流量、更不流畅。2026-12-19 实测设 `0` 不提速（5 轮中位 152 vs 170 字/s），保持默认即可 |
 | `ADP_MAX_CONCURRENT` | `3` | 单个 `AppKey` 的上游同时在途请求上限（防 `460011`；`0` 表示不限制） |
 | `ADP_MIN_INTERVAL_MS` | `350` | 单个 `AppKey` 发往上游请求的最小启动间隔（毫秒），用于平滑突发并发 |
-| `ADP_MAX_RETRIES` | `4` | 未吐首字前遇到 `460011` / `429` 时的最大自动退避重试次数 |
-| `ADP_RETRY_BASE_MS` | `2500` | 触发限流后的冷却基础时长（毫秒，连续触发时按该 `AppKey` 指数退避） |
+| `ADP_MAX_RETRIES` | `4` | 未吐首字前遇到 `460011` / `460701` / `429` 时的最大自动退避重试次数 |
+| `ADP_RETRY_BASE_MS` | `2500` | 触发限流后的冷却基础时长（毫秒，连续触发时按该 `AppKey` 指数退避）；`460701` TPM 配额限流按 6 倍起步（默认 15 秒），最长 60 秒 |
 | `ADP_SSE_URL` | 平台默认地址 | 换接口地址时用，一般不用改 |
 | `ADP_VISITOR_BIZ_ID` | `dsh` | 上游请求体的访客标识，控制台「用户」列显示的就是它。原先写死成 `copy`，所有会话在控制台里都归到同一个用户名下 |
 
@@ -62,6 +62,7 @@ deepseek-flash=你的128位AppKey
 | `4505004 应用密钥无效` | 密钥错 / 应用没发布 | 重新复制 128 位 AppKey；确认已发布 |
 | `上游思考 XXXX 字后被平台断流` / `0 正文` | 平台在思考结束后把流掐了（无 usage）；也可能是单轮上下文过大 | 发「继续」或精简上下文重试；想自动救场可开 `ADP_THINK_RETRIES=1`（实测长任务上没成功过） |
 | `460011 超出并发数限制` / `429` | 突发请求触发对应应用限流 | 代理已按 `AppKey` 内置并发控制与重试（不拖累其他模型）；仍触发可调大 `ADP_MIN_INTERVAL_MS` 或降低 `ADP_MAX_CONCURRENT` |
+| `460701 ErrCorpResourceLimitTPM` | 账号级 TPM（每分钟 token）配额限流，平台界面可能译成「达到并发上限」 | 代理按 `AppKey` 以更长冷却（默认 15 秒起步、最长 60 秒）自动退避重试；仍频繁触发说明该账号这一刻的 token 消耗超配额，稍后重试或降低并发 |
 | `460502 触发腾讯 ADP 平台内容安全审核` | 输入、思考或生成内容命中平台内容风控 | 代理已清除当前异常会话防止死循环；请替换提示词或素材里的敏感/暴力词后再试 |
 | `400400 模型请求失败` | 上游会话历史过大或平台状态异常 | 代理会在未吐字前自动换新会话灌压缩历史重试 1 次并清除旧绑定；仍触发请开新对话或设 `ADP_SESSION_MAX_TURNS=12` 定期压缩续传 |
 | 回复里出现 `< \|\|DSML \|\|` 等标记 | 模型发明了新写法 | 提 issue 并附上原文 |
@@ -77,16 +78,16 @@ req model=minimax-m4-highspeed content=… system=… tools=33 useTools=true str
 resp model=minimax-m4-highspeed text=… think=… calls=1 clean=0字 usage=1234 is_final=true system=sent
 ```
 
-`usage` 带 `(估算)` 后缀说明平台没给 `success` token_stat，是代理按 2.3 字/token 估的；`is_final=false` 且 `usage=0` 才是没正常收尾。
+`usage` 带 `(估算)` 后缀说明平台没给 `success` token_stat，是代理按 CJK 占比对应的字/token 比例（纯中文 ≈1.76、代码/英文 ≈2.3）估的；`is_final=false` 且 `usage=0` 才是没正常收尾。
 
 ---
 
 ## 兼容性与已知限制
 
 - **适用范围**：推荐用**多 Agent 协作模式**的应用（只挂 1 个 Agent、最新的 `DeepSeek-V4.1-Flash-1214`、深度思考开、推理强度深度，见 [AppKey 教程](appkey-guide.md)）。短 / 中等任务开箱即用；长任务也能出完整正文（早期单轮 15,438 字 HTML 闭合；后续实测单次 `write` 工具调用写入 **75,122 字符**完整闭合 HTML，参数 76,611 字，耗时 520.1 秒、真实 `token_stat`=63,414 无截断），但要能忍受 160～240 秒的空帧期和数分钟总耗时。v1.0.4 起代理默认不再对长思考和空帧期动手，**不需要额外配置**。平台单轮输出还受控制台「最大输出长度」约束 —— 实测设为 `8000` 时约 1.6 万字即被截断，`128000` 没有这条线。多轮与并发实测对照（`session` vs `stateless`、并发突发型/窗口期压测）见 [实测记录](console-config-tests.md#补充实测d--e--f--i多-agent-专项验证)。叠加 50 轮上下文记忆与文本级工具桥接，**适合日常辅助与中小型任务，不适合大型多文件工程项目**（大项目建议使用原生 function calling 网关）。
-- **截断判定**：长任务正常结束时平台不给 `success` token_stat，但**最后一条 `reply` 帧一定带 `is_final:true`**（可能是空 content 的收尾帧）；被平台真截断时流直接断，没有收尾帧。代理据此判定「没有 token_stat **且** 没有 `is_final` 收尾帧」才报 `finish_reason=length`；此外若流式阶段已提前下发工具名 header、收尾时该调用被判残缺而丢弃，代理也会补齐闭合 JSON（`}` / `{}`）并改报 `finish_reason=length`。注意第一条 `reply` 是用户消息回显、自带 `is_final:true`，必须排除。实测对照见 [实测记录](console-config-tests.md#is_final-与-finish_reason实测已修)。
+- **截断判定**：长任务正常结束时平台不给 `success` token_stat，但**最后一条 `reply` 帧一定带 `is_final:true`**（可能是空 content 的收尾帧）；被平台真截断时流直接断，没有收尾帧。代理据此判定「没有 token_stat **且** 没有 `is_final` 收尾帧」才报 `finish_reason=length`；此外若流式阶段已提前下发工具名 header、收尾时该调用被判残缺而丢弃，代理会先按 `ADP_CALL_CONTINUE_RETRIES` 自动要求重出完整调用，仍失败才补齐闭合 JSON（`}` / `{}`）并改报 `finish_reason=length`。截断或空回复报错后会保留原上游会话，用户发「继续」时接着原上下文，不需要换新会话重灌压缩历史。注意第一条 `reply` 是用户消息回显、自带 `is_final:true`，必须排除。实测对照见 [实测记录](console-config-tests.md#is_final-与-finish_reason实测已修)。
 - **空帧期进度提示**：思考停住后正文迟迟不来的那段（实测 155～240 秒）上游一直在推空帧，代理一个分片都不发，DSH 上完全静止、像反代死了。静默超过 20 秒后每 30 秒会在 `reasoning_content` 里插一行进度（`[代理提示：上游仍在推帧，没有断流；已静默 N 秒，思考 X 字、正文 Y 字]`）。提示行只写给客户端，不进 `result.think`，不影响 usage 估算与截断判定。
-- **用量统计（usage）**：平台给了 `success` token_stat 就用真实值（对 `procedures` 里所有跳累加 `input_count` / `output_count`，不是只取第一跳）。平台不给时（长任务正常收尾的常态）按 2.3 字/token 估算，终端 `resp` 日志会标 `usage=…(估算)`。需注意 `2.3` 来自代码/HTML 为主的样本（实测 75,122 字 HTML `write` 输出比例为 `2.457`）；后续用 6 轮纯中文散文真 `token_stat` 样本独立验证，均值为 **1.763 字/token**（加权 1.769），因此纯中文长输出的估算值会偏保守。估算的 `prompt_tokens` 按整段历史（`flattenCompact` 后的全部非 system 消息）加本轮要发的 system 算 —— OpenAI 语义下 `prompt_tokens` 就是模型这一轮看到的全部，`session` 模式下上游会话里留着的历史也算。估不到的是**平台侧自己注入的系统提示**：平台 `input_count` 实测能差 120 倍（同样 80 字输入：触发知识库路由 4212 token，不触发 35 token），所以别拿它当精确计费依据。
+- **用量统计（usage）**：平台给了 `success` token_stat 就用真实值（对 `procedures` 里所有跳累加 `input_count` / `output_count`，不是只取第一跳）。平台不给时（长任务正常收尾的常态）按 CJK 字符占比动态插值估算字/token 比例（代码/HTML 为主 ≈2.3，纯中文 ≈1.76；纯中文 6 轮真 `token_stat` 均值为 **1.763 字/token**，代码/HTML 8 轮均值 2.35），终端 `resp` 日志会标 `usage=…(估算)`。估算的 `prompt_tokens` 按整段历史（`flattenCompact` 后的全部非 system 消息）加本轮要发的 system 算 —— OpenAI 语义下 `prompt_tokens` 就是模型这一轮看到的全部，`session` 模式下上游会话里留着的历史也算。估不到的是**平台侧自己注入的系统提示**：平台 `input_count` 实测能差 120 倍（同样 80 字输入：触发知识库路由 4212 token，不触发 35 token），所以别拿它当精确计费依据。
 - **客户端适配**：以 **[DSH](https://github.com/deepseek-ai/deepseek-harness)** 为主，内部含针对 DSH 的元信息剥离（`<ctx>`、`<system-reminder>`、`Time sampled while…`）与首句会话识别；其他客户端（Cherry Studio / ChatBox / Codex CLI / Cline 等）未系统验证。
 - **接口版本**：当前基于 `/v1/qbot/chat/sse`（官方标注 **2026-12-31 下线**），新版 `/adp/v2/chat` 迁移规划中。
 - **采样参数 / 模型选择**：温度、`max_tokens` 与底层模型由平台应用配置决定，请求里的字段会被忽略。
