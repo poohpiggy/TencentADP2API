@@ -80,6 +80,27 @@ resp model=minimax-m4-highspeed text=… think=… calls=1 clean=0字 usage=1234
 
 `usage` 带 `(估算)` 后缀说明平台没给 `success` token_stat，是代理按 CJK 占比对应的字/token 比例（纯中文 ≈1.76、代码/英文 ≈2.3）估的；`is_final=false` 且 `usage=0` 才是没正常收尾。
 
+### 健康检查 `GET /healthz`
+
+返回运行时诊断，不包含任何 AppKey：
+
+```json
+{
+  "ok": true, "mode": "adp", "model": "deepseek-flash",
+  "models": ["deepseek-flash", "minimax-m4-highspeed"],
+  "ctx": "session", "key": "present",
+  "inFlight": 0, "queued": 0,
+  "sessions": 3, "branches": 2,
+  "gates": [
+    { "models": ["deepseek-flash"], "inFlight": 0, "queued": 0, "cooldownMs": 0, "rateLimitStreak": 0, "limitKind": null }
+  ]
+}
+```
+
+- `sessions`：内存里保存的上游会话数；`branches`：会话分支表的种子数（按对话首句分组）。
+- `gates`：按 AppKey 隔离的并发与限流门禁，**只列模型名、不暴露密钥**；`cooldownMs` 是剩余冷却毫秒数（>0 表示该模型正在退避），`rateLimitStreak` 是连续触发限流次数，`limitKind` 是最近一次限流类型（`tpm` = `460701` TPM 配额，`rate` = `460011` 并发/频率，`null` = 正常）。
+- 顶层 `inFlight` / `queued` 是所有门禁的合计。
+
 ---
 
 ## 兼容性与已知限制

@@ -178,7 +178,7 @@ const gates = new Map();
 function getGate(appKey) {
   let g = gates.get(appKey);
   if (!g) {
-    g = { appKey, inFlight: 0, lastLaunchAt: 0, cooldownUntil: 0, rateLimitStreak: 0, waiters: [], pumpTimer: null };
+    g = { appKey, inFlight: 0, lastLaunchAt: 0, cooldownUntil: 0, rateLimitStreak: 0, lastLimitKind: null, waiters: [], pumpTimer: null };
     gates.set(appKey, g);
   }
   return g;
@@ -242,6 +242,7 @@ function releaseSlot(g) {
 
 function triggerRateLimitCooldown(g, isTpm = false) {
   g.rateLimitStreak++;
+  g.lastLimitKind = isTpm ? 'tpm' : 'rate';
   const exp = Math.min(g.rateLimitStreak - 1, 3);
   const jitter = Math.floor(Math.random() * 600);
   // 460701 ErrCorpResourceLimitTPM 是账号级每分钟 token 配额限流，恢复比 460011 并发限流慢，起步和上限都放大
@@ -1062,7 +1063,7 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
           // 回显判定要容忍平台归一化：原先逐字节比，平台只要多一个尾空格或把 \r\n 归一成 \n，
           // 整段回显就会被当成模型回复流给客户端（实测 24,129 字的历史被灌进聊天窗口）。
           if (isEcho && isEchoOf(c, content)) continue;
-          if (gate) gate.rateLimitStreak = 0;
+          if (gate) { gate.rateLimitStreak = 0; gate.lastLimitKind = null; }
           text += c;
           onText?.(c, text);
         } else if (isEcho) {
@@ -1078,7 +1079,7 @@ async function chat({ content, systemRole, signal, onText, onThink, sessionKey, 
           ? procs.map((p) => p?.debugging?.content || '').join('')
           : (j?.payload?.content ?? j?.payload?.text ?? '');
         if (typeof c !== 'string' || !c) continue;
-        if (gate) gate.rateLimitStreak = 0;
+        if (gate) { gate.rateLimitStreak = 0; gate.lastLimitKind = null; }
         think += c;
         onThink?.(c);
         continue;
@@ -1190,6 +1191,7 @@ async function chatWithGate(opts) {
         continue;
       }
       gate.rateLimitStreak = 0;
+      gate.lastLimitKind = null;
       return res;
     } catch (e) {
       if (e?.isRateLimit && !emittedText && attempt < MAX_RETRIES) {
@@ -1276,16 +1278,36 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/healthz') {
+    const now = Date.now();
     let inFlight = 0;
     let queued = 0;
     for (const g of gates.values()) {
       inFlight += g.inFlight;
       queued += g.waiters.filter((w) => !w.aborted).length;
     }
+    const modelsByKey = new Map();
+    for (const [name, key] of modelMap) {
+      if (!modelsByKey.has(key)) modelsByKey.set(key, []);
+      modelsByKey.get(key).push(name);
+    }
+    const gateStatus = [...modelsByKey.entries()].map(([key, models]) => {
+      const g = gates.get(key);
+      return {
+        models,
+        inFlight: g?.inFlight || 0,
+        queued: g ? g.waiters.filter((w) => !w.aborted).length : 0,
+        cooldownMs: g ? Math.max(0, g.cooldownUntil - now) : 0,
+        rateLimitStreak: g?.rateLimitStreak || 0,
+        limitKind: g?.lastLimitKind || null,
+      };
+    });
     return sendJson(res, 200, {
       ok: true, mode: 'adp', model: defaultModel, models: [...modelMap.keys()], ctx: MODE,
       key: modelMap.size ? 'present' : 'missing',
       inFlight, queued,
+      sessions: sessions.size,
+      branches: convoBranches.size,
+      gates: gateStatus,
     });
   }
 

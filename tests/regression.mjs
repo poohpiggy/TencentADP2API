@@ -1626,6 +1626,25 @@ try {
     assert.ok(Math.abs(ctEn - Math.round(230 / 2.3)) <= 2, `纯英文 completion 估算应接近 100，实际 ${ctEn}`);
   }
 
+  // Scenario 43: /healthz 返回会话数、分支数与按模型聚合的门禁诊断，不泄漏 AppKey
+  {
+    const h = await (await fetch(`http://127.0.0.1:${proxyPort}/healthz`)).json();
+    assert.equal(h.ok, true);
+    assert.ok(Number.isInteger(h.sessions) && h.sessions >= 0, 'healthz 应返回 sessions');
+    assert.ok(Number.isInteger(h.branches) && h.branches >= 0, 'healthz 应返回 branches');
+    assert.ok(Array.isArray(h.gates) && h.gates.length >= 1, 'healthz 应返回 gates');
+    const g = h.gates.find((x) => Array.isArray(x.models) && x.models.includes('minimax-m4-highspeed'));
+    assert.ok(g, 'gates 应按模型名列出门禁');
+    assert.ok(Number.isInteger(g.inFlight) && g.inFlight >= 0, 'gate 应返回 inFlight');
+    assert.ok(Number.isInteger(g.queued) && g.queued >= 0, 'gate 应返回 queued');
+    assert.ok(Number.isInteger(g.cooldownMs) && g.cooldownMs >= 0, 'gate 应返回 cooldownMs');
+    assert.ok(Number.isInteger(g.rateLimitStreak) && g.rateLimitStreak >= 0, 'gate 应返回 rateLimitStreak');
+    assert.ok(g.limitKind === null || g.limitKind === 'rate' || g.limitKind === 'tpm', 'limitKind 只能是 null/rate/tpm');
+    const raw = JSON.stringify(h);
+    assert.ok(!raw.includes('dummy_key_123456'), 'healthz 不得泄漏 AppKey');
+    assert.ok(!/appkey/i.test(raw), 'healthz 不应包含 appKey 字段');
+  }
+
   console.log('All E2E scenarios passed!');
 } finally {
   const exited = proxy.exitCode !== null ? Promise.resolve() : new Promise((r) => proxy.once('exit', r));

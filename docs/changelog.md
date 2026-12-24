@@ -12,11 +12,12 @@
 
 </details>
 
-<details><summary><b>改进</b> · 紧凑历史保留工具结果、带尾巴的 task_done、动态 usage（3 项）</summary>
+<details><summary><b>改进</b> · 紧凑历史保留工具结果、带尾巴的 task_done、动态 usage、诊断接口（4 项）</summary>
 
 - **改进**：**`flattenCompact` 总长在 24K 预算内时也预先截断旧工具结果** —— 现在先按完整内容渲染，只有超过预算才逐档收紧较早的工具结果与调用参数（最近 6 条始终完整），兜底 head + 尾部切片；预算内旧工具输出原样保留（Scenario 41）
 - **改进**：**`task_done` 裸 JSON 后面带短文字时不解包** —— 放宽为只要求 JSON 之后非空白尾巴 ≤200 字，并跳过反引号 / 围栏代码区域里的 `{...}` 示例，代码示例原样保留（Scenario 38）
 - **改进**：**usage 估算固定按 2.3 字/token，纯中文偏低** —— 现在按 CJK 字符占比在 2.3（代码/英文）与 1.76（纯中文）之间动态插值，`prompt_tokens` 用整段历史加 system，`completion_tokens` 同时算正文与思考（Scenario 42）
+- **改进**：**`/healthz` 补上运行时诊断** —— 新增 `sessions`（会话数）、`branches`（分支表种子数）与 `gates`（按 AppKey 聚合的模型名、在途、排队、剩余冷却、连续限流次数、`limitKind` 为 `tpm`/`rate`/`null`，不暴露密钥）（Scenario 43）；文档补充字段说明
 
 </details>
 
